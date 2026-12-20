@@ -14,34 +14,53 @@ Grammory augments AI agents, assistants, and chatbots with an efficient and powe
 
 Grammory sits between your application and your LLM, intercepting relevant turns to extract, store, and recall memories.
 
-1. Conversation turns are passed to Grammory.
-2. Grammory prompts the LLM (via KoboldCpp) to extract memory-worthy information, using a GBNF grammar to guarantee valid, structured JSON output to process.
-3. Extracted memories are embedded and stored in ChromaDB.
+1. A conversation is passed to Grammory, with every speaker in it.
+2. For each person to learn about, Grammory makes one call to the LLM (via KoboldCpp) with the conversation as context, asking for facts about that person only. Replies like "yeah, me too" keep their meaning, and jokes, hypotheticals and sarcasm are skipped. A GBNF grammar guarantees valid, structured JSON output.
+3. Extracted facts are embedded and stored in ChromaDB against that person's ID.
 4. On future turns, relevant memories are retrieved via semantic search and injected back into context.
 
 ## Basic Usage
 
 ```python
+from datetime import datetime
 import chromadb
-from grammory import Grammory, Message
-from grammory.kobold import KoboldClient
+from grammory import Grammory, KoboldClient, KoboldError, Message
 
 client = chromadb.Client()
-kobold_client = KoboldClient()
-collection = client.create_collection(name="test_collection")
-grammory = Grammory(collection=collection, kobold_client=kobold_client)
+collection = client.create_collection(name="memories")
+grammory = Grammory(collection=collection, kobold_client=KoboldClient("http://127.0.0.1:5001"))
 
-messages: list = [
-    Message("riceroll", "I'm studying computer science at Portland State University."),
-    Message("riceroll", "I've been getting really into playing piano lately."),
-    Message("riceroll", "I usually spend my weekends playing video games with friends.")
+now = datetime.now()
+messages = [
+    # Message(user_id, name, content, sent_at): the LLM only sees the name; facts are stored under user_id
+    Message("8f3a01", "riceroll", "I'm studying computer science at Portland State University.", now),
+    Message("bot", "Miko", "nerd. what do you do for fun then?", now),
+    Message("8f3a01", "riceroll", "Piano lately, and video games with friends on weekends.", now),
 ]
 
-grammory.add_user_fact(messages=messages)
-search_result = grammory.search("what does riceroll usually do?")
+try:
+    # user_ids: who to learn about (default: everyone who speaks). Leave the bot out.
+    learned = grammory.add_user_fact(messages, user_ids=["8f3a01"])
+except KoboldError:
+    ...  # kobold was unreachable or failed; nothing was stored, so retry the batch later
+
+search_result = grammory.search("what does riceroll usually do?", filters={"user_id": "8f3a01"})
 print(search_result.results)
 ```
 
+- `sent_at` is optional. The date of the last message that has one resolves relative times like "yesterday", so a batch that runs after midnight still dates things correctly. Without it, today's date is used.
+- Long conversations are read in windows of `window_size` messages (default 40), with one LLM call per person who speaks in each window.
+- Output that was cut short or isn't valid is logged and gives no facts for that person, since a retry wouldn't fix it.
+
+## Checking the prompt against a real model
+
+Unit tests use fakes. To see what a real model makes of the extraction prompt, run the cases in `tools/llmcases.py` against a live KoboldCpp:
+
+```bash
+uv run python -m tools.promptcheck --url http://127.0.0.1:5001
+```
+
+With `--record`, the responses are saved to `tests/testdata/recordings.json`, and `tests/test_replay.py` then checks the parsing against them with no model running. Re-record after changing the prompt: replay cases whose prompt changed are skipped.
 
 ## Installation
 
@@ -55,7 +74,7 @@ pip install git+https://github.com/ricer0ll/Grammory.git
 
 - [KoboldCpp](https://github.com/LostRuins/koboldcpp) with GBNF grammar support enabled
 - [ChromaDB](https://www.trychroma.com/)
-- Python 3.11+
+- Python 3.14+
 
 ## Grammory vs. mem0ai
 
