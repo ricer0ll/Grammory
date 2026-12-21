@@ -13,14 +13,14 @@ def test_replay(case):
     if not RECORDINGS:
         pytest.skip("no recordings yet; run python -m tools.promptcheck --record against a live kobold")
     try:
-        facts, problem = case.run(Replayer(RECORDINGS))
+        got, problem = case.run(Replayer(RECORDINGS))
     except NotRecorded:
         pytest.skip("not recorded, or the prompt changed since recording")
-    assert not problem, f"got {facts}: {problem}"
+    assert not problem, f"got {got}: {problem}"
 
 
 def test_replayer_matches_recorder(tmp_path, monkeypatch):
-    def live_generate(self, system, prompt, grammar):
+    def live_generate(self, system, prompt, grammar, max_length=None):
         return '{"facts": ["bob is from Texas"]}'
 
     monkeypatch.setattr("grammory.kobold.KoboldClient.generate", live_generate)

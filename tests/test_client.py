@@ -3,15 +3,26 @@ import uuid
 import chromadb
 import pytest
 
-from grammory import Grammory, KoboldError, Message
+from grammory import Decision, Grammory, KoboldError, MemoryChange, Message
 from fakekobold import FakeKobold
 
 ALICE, BOB, MIKO = "1", "2", "9"
 
 
-def new_grammory(kobold, window_size=40) -> tuple[Grammory, chromadb.Collection]:
+class Clock:
+    def __init__(self, t: float = 1_000_000.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def new_grammory(kobold, window_size=40, clock=None) -> tuple[Grammory, chromadb.Collection]:
     collection = chromadb.Client().create_collection(name=f"test_{uuid.uuid4().hex}")
-    return Grammory(collection=collection, kobold_client=kobold, window_size=window_size), collection
+    grammory = Grammory(
+        collection=collection, kobold_client=kobold, window_size=window_size, now=clock or Clock()
+    )
+    return grammory, collection
 
 
 def stored(collection) -> list[tuple[str, str]]:
@@ -26,13 +37,18 @@ GROUP_CHAT = [
 ]
 
 
+# --- extraction ---
+
 def test_facts_are_stored_against_the_user_they_are_about():
     kobold = FakeKobold({ALICE: ["alice is vegetarian"], BOB: ["bob plays guitar"]})
     grammory, collection = new_grammory(kobold)
 
-    learned = grammory.add_user_fact(GROUP_CHAT, user_ids=[ALICE, BOB])
+    changes = grammory.add_user_fact(GROUP_CHAT, user_ids=[ALICE, BOB])
 
-    assert learned == {ALICE: ["alice is vegetarian"], BOB: ["bob plays guitar"]}
+    assert [(c.user_id, c.action, c.new) for c in changes] == [
+        (ALICE, "ADD", "alice is vegetarian"),
+        (BOB, "ADD", "bob plays guitar"),
+    ]
     assert stored(collection) == [(ALICE, "alice is vegetarian"), (BOB, "bob plays guitar")]
 
 
@@ -79,12 +95,12 @@ def test_targets_with_no_messages_are_skipped():
 def test_nothing_learned_stores_nothing():
     grammory, collection = new_grammory(FakeKobold())
 
-    assert grammory.add_user_fact(GROUP_CHAT) == {}
-    assert grammory.add_user_fact([]) == {}
+    assert grammory.add_user_fact(GROUP_CHAT) == []
+    assert grammory.add_user_fact([]) == []
     assert stored(collection) == []
 
 
-def test_kobold_failure_stores_nothing_and_raises():
+def test_extraction_failure_stores_nothing_and_raises():
     grammory, collection = new_grammory(FakeKobold(error=KoboldError("down")))
 
     with pytest.raises(KoboldError):
@@ -92,15 +108,212 @@ def test_kobold_failure_stores_nothing_and_raises():
     assert stored(collection) == []
 
 
-def test_window_size_must_be_positive():
+def test_settings_must_be_positive():
+    collection = chromadb.Client().create_collection(name=f"test_{uuid.uuid4().hex}")
     with pytest.raises(ValueError):
-        new_grammory(FakeKobold(), window_size=0)
+        Grammory(collection, FakeKobold(), window_size=0)
+    with pytest.raises(ValueError):
+        Grammory(collection, FakeKobold(), reconcile_candidates=0)
+
+
+# --- reconcile ---
+
+def seed(grammory, user_id, *facts, source="") -> list[str]:
+    """Store facts directly, skipping kobold."""
+    return [grammory._insert(user_id, fact, source) for fact in facts]
+
+
+def test_first_fact_for_a_user_skips_reconcile():
+    kobold = FakeKobold({BOB: ["bob plays guitar"]})
+    grammory, _ = new_grammory(kobold)
+    seed(grammory, ALICE, "alice plays guitar")  # someone else's facts don't count
+
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+
+    assert kobold.reconcile_calls == []
+
+
+def test_new_fact_is_reconciled_against_the_users_similar_facts():
+    kobold = FakeKobold({BOB: ["bob plays the guitar"]}, decisions=[Decision("ADD")])
+    grammory, _ = new_grammory(kobold)
+    seed(grammory, BOB, "bob plays guitar", "bob is from Texas")
+    seed(grammory, ALICE, "alice plays guitar")
+
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+
+    [(fact, existing)] = kobold.reconcile_calls
+    assert fact == "bob plays the guitar"
+    assert sorted(existing) == ["bob is from Texas", "bob plays guitar"]
+    assert existing[0] == "bob plays guitar"  # most similar first
+
+
+def test_candidates_are_capped():
+    kobold = FakeKobold({BOB: ["bob fact"]}, decisions=[Decision("NOOP", 0)])
+    grammory, _ = new_grammory(kobold)
+    grammory.reconcile_candidates = 2
+    seed(grammory, BOB, "a", "b", "c")
+
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+
+    assert len(kobold.reconcile_calls[0][1]) == 2
+
+
+def test_exact_duplicate_is_a_noop_without_asking_kobold():
+    kobold = FakeKobold({BOB: ["Bob plays  guitar."]})
+    grammory, collection = new_grammory(kobold)
+    [existing_id] = seed(grammory, BOB, "bob plays guitar")
+
+    [change] = grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+
+    assert change == MemoryChange(BOB, "NOOP", "Bob plays  guitar.", memory_id=existing_id)
+    assert kobold.reconcile_calls == []
+    assert stored(collection) == [(BOB, "bob plays guitar")]
+
+
+def test_noop_keeps_what_is_stored():
+    kobold = FakeKobold({BOB: ["bob plays the guitar"]}, decisions=[Decision("NOOP", 0)])
+    grammory, collection = new_grammory(kobold)
+    [existing_id] = seed(grammory, BOB, "bob plays guitar")
+
+    [change] = grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+
+    assert (change.action, change.memory_id) == ("NOOP", existing_id)
+    assert stored(collection) == [(BOB, "bob plays guitar")]
+
+
+def test_update_rewrites_the_fact_in_place():
+    clock = Clock(1000)
+    kobold = FakeKobold({BOB: ["bob moved to Ohio"]}, decisions=[Decision("UPDATE", 0, "bob lives in Ohio")])
+    grammory, collection = new_grammory(kobold, clock=clock)
+    [existing_id] = seed(grammory, BOB, "bob lives in Texas", source="minecraft")
+    clock.t = 2000
+
+    [change] = grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB], source="discord")
+
+    assert change == MemoryChange(
+        BOB, "UPDATE", "bob moved to Ohio", memory_id=existing_id,
+        old="bob lives in Texas", new="bob lives in Ohio",
+    )
+    [memory] = grammory.get_all(BOB)
+    assert (memory.id, memory.memory) == (existing_id, "bob lives in Ohio")
+    assert (memory.created_at, memory.updated_at, memory.last_recalled_at) == (1000, 2000, 1000)
+    assert memory.source == "discord"
+
+
+def test_delete_removes_the_stale_fact():
+    kobold = FakeKobold({BOB: ["bob quit guitar"]}, decisions=[Decision("DELETE", 1)])
+    grammory, collection = new_grammory(kobold)
+    seed(grammory, BOB, "bob plays guitar", "bob has a cat")
+
+    [change] = grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+
+    assert change.action == "DELETE"
+    # index 1 of the similarity-ordered candidates, whichever fact that was
+    remaining = [m.memory for m in grammory.get_all(BOB)]
+    assert len(remaining) == 1 and change.old not in remaining
+
+
+def test_facts_in_one_batch_see_each_other():
+    kobold = FakeKobold({BOB: ["bob plays guitar", "bob plays guitar"]})
+    grammory, collection = new_grammory(kobold)
+
+    changes = grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+
+    assert [c.action for c in changes] == ["ADD", "NOOP"]
+    assert stored(collection) == [(BOB, "bob plays guitar")]
+
+
+def test_retrying_a_batch_does_not_duplicate():
+    kobold = FakeKobold({BOB: ["bob plays guitar"]})
+    grammory, collection = new_grammory(kobold)
+
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+
+    assert stored(collection) == [(BOB, "bob plays guitar")]
+
+
+def test_reconcile_failure_keeps_earlier_changes_and_raises():
+    kobold = FakeKobold({ALICE: ["alice is vegetarian"], BOB: ["bob plays guitar"]},
+                        reconcile_error=KoboldError("down"))
+    grammory, collection = new_grammory(kobold)
+    seed(grammory, BOB, "bob has a cat")
+
+    with pytest.raises(KoboldError):
+        grammory.add_user_fact(GROUP_CHAT, user_ids=[ALICE, BOB])
+    assert stored(collection) == [(ALICE, "alice is vegetarian"), (BOB, "bob has a cat")]
+
+
+def test_new_facts_get_epoch_metadata_and_source():
+    kobold = FakeKobold({BOB: ["bob plays guitar"]})
+    grammory, _ = new_grammory(kobold, clock=Clock(1234.9))
+
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB], source="discord")
+
+    [memory] = grammory.get_all(BOB)
+    assert (memory.created_at, memory.updated_at, memory.last_recalled_at) == (1234, 1234, 1234)
+    assert memory.source == "discord"
+    assert memory.distance is None
+
+
+# --- management ---
+
+def test_get_all_is_one_users_facts_oldest_first():
+    clock = Clock(10)
+    grammory, _ = new_grammory(FakeKobold(), clock=clock)
+    seed(grammory, BOB, "second")
+    clock.t = 5
+    seed(grammory, BOB, "first")
+    seed(grammory, ALICE, "not bob's")
+
+    assert [m.memory for m in grammory.get_all(BOB)] == ["first", "second"]
+    assert grammory.get_all("nobody") == []
+
+
+def test_update_and_delete():
+    clock = Clock(10)
+    grammory, _ = new_grammory(FakeKobold(), clock=clock)
+    keep, drop = seed(grammory, BOB, "bob likes tea", "bob likes coffee")
+    clock.t = 20
+
+    grammory.update(keep, "bob likes green tea")
+    grammory.delete(drop)
+
+    [memory] = grammory.get_all(BOB)
+    assert (memory.id, memory.memory, memory.updated_at) == (keep, "bob likes green tea", 20)
+    with pytest.raises(KeyError):
+        grammory.update("missing", "x")
+    with pytest.raises(KeyError):
+        grammory.delete(drop)
+
+
+def test_delete_all_forgets_one_user():
+    grammory, collection = new_grammory(FakeKobold())
+    seed(grammory, BOB, "a", "b")
+    seed(grammory, ALICE, "c")
+
+    assert grammory.delete_all(BOB) == 2
+    assert grammory.delete_all(BOB) == 0
+    assert stored(collection) == [(ALICE, "c")]
+
+
+def test_mark_recalled():
+    clock = Clock(10)
+    grammory, _ = new_grammory(FakeKobold(), clock=clock)
+    recalled, other = seed(grammory, BOB, "a", "b")
+    clock.t = 99
+
+    grammory.mark_recalled([recalled, recalled, "missing"])
+    grammory.mark_recalled([])
+
+    times = {m.id: m.last_recalled_at for m in grammory.get_all(BOB)}
+    assert times == {recalled: 99, other: 10}
 
 
 def test_search():
-    kobold = FakeKobold({BOB: ["bob is vegetarian and allergic to nuts", "bob plays guitar"]})
-    grammory, _ = new_grammory(kobold)
-    grammory.add_user_fact(GROUP_CHAT)
+    grammory, _ = new_grammory(FakeKobold())
+    seed(grammory, BOB, "bob is vegetarian and allergic to nuts", "bob plays guitar")
+    seed(grammory, ALICE, "alice is allergic to fruit")
 
     result = grammory.search("What are bob's dietary restrictions?", filters={"user_id": BOB})
 
@@ -108,3 +321,12 @@ def test_search():
     assert result.results[0].user_id == BOB
     assert result.results[0].memory == "bob is vegetarian and allergic to nuts"
     assert isinstance(result.results[0].distance, float)
+
+
+def test_old_string_timestamps_read_as_zero():
+    grammory, collection = new_grammory(FakeKobold())
+    collection.add(ids=["old"], documents=["bob is old"],
+                   metadatas=[{"user_id": BOB, "created_at": "2025-09-03 11:01:00"}])
+
+    [memory] = grammory.get_all(BOB)
+    assert (memory.created_at, memory.updated_at, memory.last_recalled_at, memory.source) == (0, 0, 0, "")

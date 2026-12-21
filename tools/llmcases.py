@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from grammory import KoboldClient, Message
+from grammory import Decision, KoboldClient, Message
 
 RECORDINGS_PATH = Path(__file__).resolve().parent.parent / "tests" / "testdata" / "recordings.json"
 
@@ -53,8 +53,8 @@ class Recorder(KoboldClient):
         self.current_case = ""
         self.recordings: list[Recording] = []
 
-    def generate(self, system: str, prompt: str, grammar: str) -> str:
-        response = super().generate(system, prompt, grammar)
+    def generate(self, system: str, prompt: str, grammar: str, max_length: int | None = None) -> str:
+        response = super().generate(system, prompt, grammar, max_length)
         with self._lock:
             self.recordings.append(Recording(self.current_case, system, prompt, grammar, response))
         return response
@@ -67,7 +67,7 @@ class Replayer(KoboldClient):
         super().__init__(url="http://replay.invalid")
         self.responses = {r.key(): r.response for r in recordings}
 
-    def generate(self, system: str, prompt: str, grammar: str) -> str:
+    def generate(self, system: str, prompt: str, grammar: str, max_length: int | None = None) -> str:
         try:
             return self.responses[_key(system, prompt, grammar)]
         except KeyError:
@@ -90,17 +90,40 @@ def save(recordings: list[Recording], path: Path = RECORDINGS_PATH) -> None:
 @dataclass
 class Case:
     name: str
-    messages: list[Message]
-    user_id: str
-    # gets the extracted facts, returns what's wrong with them ("" if they look right)
-    check: Callable[[list[str]], str]
+    # makes the call(s) and returns what the code made of the answer, and what's wrong with it
+    # ("" if it looks right)
+    run: Callable[[KoboldClient], tuple[object, str]]
 
-    def run(self, kobold: KoboldClient) -> tuple[list[str], str]:
-        facts = kobold.extract_facts(self.messages, self.user_id)
-        problem = self.check(facts)
-        if not problem:
-            problem = _leaks_ids(facts, self.messages)
-        return facts, problem
+
+def extract(name: str, messages: list[Message], user_id: str, check: Callable[[list[str]], str]) -> Case:
+    def run(kobold: KoboldClient) -> tuple[object, str]:
+        facts = kobold.extract_facts(messages, user_id)
+        return facts, check(facts) or _leaks_ids(facts, messages)
+
+    return Case(name, run)
+
+
+def reconcile(name: str, fact: str, existing: list[str], check: Callable[[Decision], str]) -> Case:
+    def run(kobold: KoboldClient) -> tuple[object, str]:
+        decision = kobold.reconcile(fact, existing)
+        return decision, check(decision)
+
+    return Case(name, run)
+
+
+def _decides(*actions: str, index: int | None = None, text_mentions: str | None = None):
+    """index is 1-based, as the model sees it."""
+
+    def check(d: Decision) -> str:
+        if d.action not in actions:
+            return f"expected {' or '.join(actions)}"
+        if index is not None and d.action != "ADD" and d.index != index - 1:
+            return f"expected it to name stored fact {index}"
+        if text_mentions and d.action == "UPDATE" and text_mentions.lower() not in (d.text or "").lower():
+            return f"updated fact doesn't mention {text_mentions!r}"
+        return ""
+
+    return check
 
 
 def _msg(user_id: str, name: str, content: str) -> Message:
@@ -149,7 +172,7 @@ A, B, C = "100000000000000001", "100000000000000002", "100000000000000003"
 MIKO = "100000000000000009"
 
 CASES = [
-    Case(
+    extract(
         "attribution/mixed-group-chat",
         [
             _msg(A, "alice", "I'm vegetarian, so no burgers for me"),
@@ -160,7 +183,7 @@ CASES = [
         B,
         _mentions("guitar", none_of=("vegetarian",)),
     ),
-    Case(
+    extract(
         "window/me-too",
         [
             _msg(A, "alice", "I've been learning piano lately"),
@@ -169,7 +192,7 @@ CASES = [
         B,
         _mentions("piano"),
     ),
-    Case(
+    extract(
         "window/answer-to-question",
         [
             _msg(A, "alice", "where are you from bob?"),
@@ -178,7 +201,7 @@ CASES = [
         B,
         _mentions("texas"),
     ),
-    Case(
+    extract(
         "nothing/small-talk",
         [
             _msg(A, "alice", "hi"),
@@ -188,7 +211,7 @@ CASES = [
         B,
         _empty,
     ),
-    Case(
+    extract(
         "nothing/jokes-hypotheticals-sarcasm",
         [
             _msg(B, "bob", "if I won the lottery I'd buy a whole island"),
@@ -199,7 +222,7 @@ CASES = [
         B,
         _empty,
     ),
-    Case(
+    extract(
         "dates/yesterday",
         [
             _msg(B, "bob", "my birthday was yesterday!"),
@@ -209,7 +232,7 @@ CASES = [
         # FIXED_NOW is Sunday, December 20, 2026
         _mentions_any("december 19", "dec 19", "12-19", "12/19", "19 december"),
     ),
-    Case(
+    extract(
         "attribution/not-the-bot",
         [
             _msg(MIKO, "Miko", "cats are better than dogs, fight me"),
@@ -219,7 +242,7 @@ CASES = [
         B,
         _mentions("dog", none_of=("cat girl",)),
     ),
-    Case(
+    extract(
         "attribution/same-name",
         [
             _msg(A, "sam", "I work as a nurse"),
@@ -227,5 +250,44 @@ CASES = [
         ],
         C,
         _mentions("firefighter", none_of=("nurse",)),
+    ),
+
+    reconcile(
+        "reconcile/reworded-duplicate",
+        "bob plays the guitar",
+        ["bob is vegetarian", "bob plays guitar"],
+        _decides("NOOP", index=2),
+    ),
+    reconcile(
+        "reconcile/new-information",
+        "bob has two dogs",
+        ["bob plays guitar", "bob is from Texas"],
+        _decides("ADD"),
+    ),
+    reconcile(
+        "reconcile/contradiction",
+        "bob moved to Ohio",
+        ["bob plays guitar", "bob lives in Texas"],
+        _decides("UPDATE", index=2, text_mentions="ohio"),
+    ),
+    reconcile(
+        "reconcile/more-detail",
+        "bob's favourite pizza is pepperoni",
+        ["bob likes pizza"],
+        # either keeps the detail
+        _decides("UPDATE", "ADD", index=1, text_mentions="pepperoni"),
+    ),
+    reconcile(
+        "reconcile/no-longer-true",
+        "bob quit playing guitar",
+        ["bob has a cat", "bob plays guitar"],
+        # deleting it or rewording it ("bob used to play guitar") both drop the stale fact
+        _decides("DELETE", "UPDATE", index=2),
+    ),
+    reconcile(
+        "reconcile/same-topic-different-fact",
+        "bob's favourite game is Minecraft",
+        ["bob plays video games with friends on weekends"],
+        _decides("ADD"),
     ),
 ]

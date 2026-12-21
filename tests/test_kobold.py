@@ -114,3 +114,70 @@ def test_kobold_failures_raise_kobold_error(session):
 )
 def test_parse_facts(text, want):
     assert parse_facts(text) == want
+
+
+# --- reconcile ---
+
+from grammory import Decision
+from grammory.grammar import reconcile_grammar
+from grammory.kobold import RECONCILE_MAX_LENGTH, parse_decision
+from grammory.prompts import RECONCILE_SYSTEM_PROMPT
+
+
+def test_reconcile_sends_numbered_facts_and_a_grammar_for_them():
+    session = FakeSession(generation("UPDATE 2: bob lives in Ohio"))
+
+    decision = client(session).reconcile("bob moved to Ohio", ["bob plays guitar", "bob lives in Texas"])
+
+    assert decision == Decision("UPDATE", 1, "bob lives in Ohio")
+    req = session.requests[0]["json"]
+    assert req["memory"] == SYSTEM_BOS_TOKEN + RECONCILE_SYSTEM_PROMPT
+    assert req["prompt"] == (
+        BOS_TOKEN
+        + "Stored facts:\n1. bob plays guitar\n2. bob lives in Texas\nNew fact: bob moved to Ohio"
+        + EOS_TOKEN
+    )
+    assert req["grammar"] == reconcile_grammar(2)
+    assert req["max_length"] == RECONCILE_MAX_LENGTH
+
+
+def test_reconcile_with_nothing_stored_adds_without_a_call():
+    session = FakeSession(error=AssertionError("no call expected"))
+
+    assert client(session).reconcile("bob has a dog", []) == Decision("ADD")
+    assert session.requests == []
+
+
+def test_reconcile_failure_raises_kobold_error():
+    with pytest.raises(KoboldError):
+        client(FakeSession(error=requests.Timeout("slow"))).reconcile("x", ["y"])
+
+
+def test_reconcile_grammar_only_allows_existing_facts():
+    assert reconcile_grammar(3).splitlines() == [
+        'root ::= "ADD" | "NOOP " id | "UPDATE " id ": " text | "DELETE " id',
+        'id ::= "1" | "2" | "3"',
+        r"text ::= [^\n]+",
+    ]
+    assert reconcile_grammar(0) == 'root ::= "ADD"'
+
+
+@pytest.mark.parametrize(
+    "text, want",
+    [
+        ("ADD", Decision("ADD")),
+        ("NOOP 1", Decision("NOOP", 0)),
+        ("DELETE 2", Decision("DELETE", 1)),
+        ("UPDATE 2: bob lives in Ohio", Decision("UPDATE", 1, "bob lives in Ohio")),
+        (" UPDATE 1:  spaced  \n", Decision("UPDATE", 0, "spaced")),
+        ("DELETE 3", Decision("ADD")),  # no fact 3
+        ("NOOP 0", Decision("ADD")),
+        ("UPDATE 1: ", Decision("ADD")),
+        ("MAYBE", Decision("ADD")),
+        ("", Decision("ADD")),
+    ],
+    ids=["add", "noop", "delete", "update", "whitespace", "out-of-range", "zero", "empty-update",
+         "garbage", "empty"],
+)
+def test_parse_decision(text, want):
+    assert parse_decision(text, existing_count=2) == want

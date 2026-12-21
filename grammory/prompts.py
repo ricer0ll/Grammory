@@ -96,3 +96,55 @@ def build_extract_prompt(messages: list[Message], target_user_id: str, today: da
         f"Conversation:\n{conversation}\n"
         f"Target: {labels[target_user_id]}"
     )
+
+
+RECONCILE_SYSTEM_PROMPT = """You keep a list of remembered facts about a person up to date. You are given the stored facts most similar to a new fact, numbered, and the new fact. Decide what to do with the new fact:
+
+- ADD: the new fact is new information that none of the stored facts cover.
+- NOOP n: stored fact n already says the same thing, even in different words, or says more than the new fact.
+- UPDATE n: text: the new fact adds detail to stored fact n, or replaces it because things changed (they moved, changed jobs, changed their mind). Write the fact as it should now read, as one short sentence.
+- DELETE n: the new fact says stored fact n is no longer true, and there is nothing else worth keeping.
+
+Only UPDATE or DELETE a fact when the new fact is about the same thing. Two different facts about the same topic are both kept: ADD.
+
+Examples:
+
+Stored facts:
+1. bob plays guitar
+2. bob is vegetarian
+New fact: bob plays the guitar
+Decision: NOOP 1
+
+Stored facts:
+1. bob plays guitar
+New fact: bob has two dogs
+Decision: ADD
+
+Stored facts:
+1. bob lives in Texas
+2. bob plays guitar
+New fact: bob moved to Ohio
+Decision: UPDATE 1: bob lives in Ohio
+
+Stored facts:
+1. bob likes pizza
+New fact: bob's favourite pizza is pepperoni
+Decision: UPDATE 1: bob likes pizza, pepperoni most of all
+
+Stored facts:
+1. bob is learning piano
+2. bob has a cat
+New fact: bob gave up on learning piano
+Decision: DELETE 1
+
+Stored facts:
+1. bob likes horror movies
+New fact: bob's favourite movie is Alien
+Decision: ADD
+
+Decide for the stored facts and new fact you are given, in the format shown above."""
+
+
+def build_reconcile_prompt(fact: str, existing: list[str]) -> str:
+    stored = "\n".join(f"{n}. {text}" for n, text in enumerate(existing, start=1))
+    return f"Stored facts:\n{stored}\nNew fact: {fact}"

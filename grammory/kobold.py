@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import date
@@ -7,10 +8,15 @@ from datetime import date
 import requests
 from pydantic import ValidationError
 
-from .dataclasses import Message
-from .grammar import FACTS_GRAMMAR
+from .dataclasses import Decision, Message
+from .grammar import FACTS_GRAMMAR, reconcile_grammar
 from .models import TextCompletionRequest, TextCompletionResponse
-from .prompts import EXTRACT_FACTS_SYSTEM_PROMPT, build_extract_prompt
+from .prompts import (
+    EXTRACT_FACTS_SYSTEM_PROMPT,
+    RECONCILE_SYSTEM_PROMPT,
+    build_extract_prompt,
+    build_reconcile_prompt,
+)
 
 log = logging.getLogger(__name__)
 
@@ -19,6 +25,8 @@ EOS_TOKEN = "{{[OUTPUT]}}"
 SYSTEM_BOS_TOKEN = "{{[SYSTEM]}}"
 
 DEFAULT_TIMEOUT = 120.0
+# A decision is a word and maybe one short sentence
+RECONCILE_MAX_LENGTH = 120
 
 
 class KoboldError(Exception):
@@ -31,6 +39,11 @@ class KoboldInterface(ABC):
     def extract_facts(self, messages: list[Message], user_id: str) -> list[str]:
         """Extract facts about the user with user_id from a conversation. The other messages are
         context only. Returns [] when there's nothing to learn."""
+
+    @abstractmethod
+    def reconcile(self, fact: str, existing: list[str]) -> Decision:
+        """Decide what to do with a new fact given the most similar stored facts: add it, update
+        or delete one of them, or nothing. Decision.index points into existing."""
 
 
 class KoboldClient(KoboldInterface):
@@ -54,13 +67,24 @@ class KoboldClient(KoboldInterface):
         text = self.generate(EXTRACT_FACTS_SYSTEM_PROMPT, prompt, FACTS_GRAMMAR)
         return parse_facts(text)
 
-    def generate(self, system: str, prompt: str, grammar: str) -> str:
+    def reconcile(self, fact: str, existing: list[str]) -> Decision:
+        if not existing:
+            return Decision("ADD")
+        prompt = build_reconcile_prompt(fact, existing)
+        text = self.generate(
+            RECONCILE_SYSTEM_PROMPT, prompt, reconcile_grammar(len(existing)), RECONCILE_MAX_LENGTH
+        )
+        return parse_decision(text, len(existing))
+
+    def generate(self, system: str, prompt: str, grammar: str, max_length: int | None = None) -> str:
         """One GBNF-constrained text completion. Raises KoboldError if it fails."""
         request = TextCompletionRequest(
             memory=SYSTEM_BOS_TOKEN + system,
             prompt=BOS_TOKEN + prompt + EOS_TOKEN,
             grammar=grammar,
         )
+        if max_length is not None:
+            request.max_length = max_length
         try:
             response = self.session.post(
                 self.url + "/api/v1/generate",
@@ -102,3 +126,30 @@ def parse_facts(text: str) -> list[str]:
         log.warning("kobold output has no facts list: %r", text[:200])
         return []
     return [fact.strip() for fact in facts if isinstance(fact, str) and fact.strip()]
+
+
+_DECISION = re.compile(r"(ADD)|(NOOP|DELETE) (\d+)|(UPDATE) (\d+): (.+)", re.DOTALL)
+
+
+def parse_decision(text: str, existing_count: int) -> Decision:
+    """Read a reconcile decision. The grammar makes it well formed, so anything else is a bug or a
+    cut-off answer: it's logged and the fact is added, so nothing is lost (a duplicate is the worst
+    case)."""
+    match = _DECISION.fullmatch(text.strip())
+    if not match:
+        log.warning("couldn't parse reconcile decision: %r", text[:200])
+        return Decision("ADD")
+
+    if match[1]:
+        return Decision("ADD")
+    action = match[2] or match[4]
+    index = int(match[3] or match[5]) - 1
+    if not 0 <= index < existing_count:
+        log.warning("reconcile decision names a fact that doesn't exist: %r", text[:200])
+        return Decision("ADD")
+    if action == "UPDATE":
+        new_text = match[6].strip()
+        if not new_text:
+            return Decision("ADD")
+        return Decision("UPDATE", index, new_text)
+    return Decision(action, index)

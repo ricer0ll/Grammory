@@ -16,7 +16,7 @@ Grammory sits between your application and your LLM, intercepting relevant turns
 
 1. A conversation is passed to Grammory, with every speaker in it.
 2. For each person to learn about, Grammory makes one call to the LLM (via KoboldCpp) with the conversation as context, asking for facts about that person only. Replies like "yeah, me too" keep their meaning, and jokes, hypotheticals and sarcasm are skipped. A GBNF grammar guarantees valid, structured JSON output.
-3. Extracted facts are embedded and stored in ChromaDB against that person's ID.
+3. Each new fact is compared with that person's most similar stored facts, and the LLM decides to add it, update or delete a stored fact (a newer fact replaces one it contradicts), or drop it as already known. Facts are stored in ChromaDB against the person's ID, so memories stay current instead of piling up duplicates.
 4. On future turns, relevant memories are retrieved via semantic search and injected back into context.
 
 ## Basic Usage
@@ -40,9 +40,11 @@ messages = [
 
 try:
     # user_ids: who to learn about (default: everyone who speaks). Leave the bot out.
-    learned = grammory.add_user_fact(messages, user_ids=["8f3a01"])
+    changes = grammory.add_user_fact(messages, user_ids=["8f3a01"], source="discord")
+    for change in changes:
+        print(change.action, change.fact, change.old, change.new)  # ADD / UPDATE / DELETE / NOOP
 except KoboldError:
-    ...  # kobold was unreachable or failed; nothing was stored, so retry the batch later
+    ...  # kobold was unreachable or failed; retry the batch later (facts already stored come back as NOOP)
 
 search_result = grammory.search("what does riceroll usually do?", filters={"user_id": "8f3a01"})
 print(search_result.results)
@@ -51,6 +53,19 @@ print(search_result.results)
 - `sent_at` is optional. The date of the last message that has one resolves relative times like "yesterday", so a batch that runs after midnight still dates things correctly. Without it, today's date is used.
 - Long conversations are read in windows of `window_size` messages (default 40), with one LLM call per person who speaks in each window.
 - Output that was cut short or isn't valid is logged and gives no facts for that person, since a retry wouldn't fix it.
+- Each new fact is reconciled against the person's `reconcile_candidates` (default 5) most similar facts. A fact stored word for word already, or a person's first fact, skips the LLM call. Decisions are logged at INFO.
+
+## Managing memories
+
+```python
+memories = grammory.get_all("8f3a01")             # every fact about a user, oldest first
+grammory.update(memories[0].id, "riceroll studies CS at PSU")
+grammory.delete(memories[0].id)                   # KeyError if it doesn't exist
+grammory.delete_all("8f3a01")                     # forget a user; returns how many facts
+grammory.mark_recalled([m.id for m in search_result.results])  # facts you put in a prompt
+```
+
+Each `Memory` carries `created_at`, `updated_at` and `last_recalled_at` as epoch seconds, plus the `source` it came from, so they can be filtered on with Chroma `where` clauses (e.g. to prune facts that haven't been recalled in months).
 
 ## Checking the prompt against a real model
 

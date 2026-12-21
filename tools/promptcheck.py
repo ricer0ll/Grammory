@@ -29,12 +29,12 @@ def main() -> int:
     for case in CASES:
         kobold.current_case = case.name
         try:
-            facts, problem = case.run(kobold)
+            got, problem = case.run(kobold)
         except KoboldError as e:
             print(f"ERROR {case.name}: {e}")
             return 2
         status = "ok  " if not problem else "FAIL"
-        print(f"{status} {case.name}: {facts}" + (f"\n     {problem}" if problem else ""))
+        print(f"{status} {case.name}: {got}" + (f"\n     {problem}" if problem else ""))
         failed += bool(problem)
 
     if args.record:
