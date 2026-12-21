@@ -172,6 +172,27 @@ class Grammory:
             self.collection.delete(ids=ids)
         return len(ids)
 
+    def prune(self, user_id: str, max_facts: int) -> int:
+        """Keep at most max_facts facts about a user, dropping the least recently recalled first
+        (the oldest first among equals). Returns how many were deleted."""
+        if max_facts < 0:
+            raise ValueError("max_facts can't be negative")
+        memories = self.get_all(user_id)
+        if len(memories) <= max_facts:
+            return 0
+        keep_last = sorted(memories, key=lambda m: (m.last_recalled_at, m.created_at, m.id))
+        drop = [m.id for m in keep_last[: len(memories) - max_facts]]
+        self.collection.delete(ids=drop)
+        return len(drop)
+
+    def delete_idle(self, before: int) -> int:
+        """Forget every fact, whoever it's about, last recalled before this epoch time. A new fact
+        counts as recalled when it's added. Returns how many were deleted."""
+        ids = self.collection.get(where={"last_recalled_at": {"$lt": before}}, include=[])["ids"]
+        if ids:
+            self.collection.delete(ids=ids)
+        return len(ids)
+
     def mark_recalled(self, memory_ids: Iterable[str]) -> None:
         """Record that facts were used, e.g. put in a prompt. Unknown IDs are ignored."""
         ids = list(dict.fromkeys(memory_ids))

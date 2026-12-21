@@ -63,6 +63,8 @@ grammory.update(memories[0].id, "riceroll studies CS at PSU")
 grammory.delete(memories[0].id)                   # KeyError if it doesn't exist
 grammory.delete_all("8f3a01")                     # forget a user; returns how many facts
 grammory.mark_recalled([m.id for m in search_result.results])  # facts you put in a prompt
+grammory.prune("8f3a01", 100)                     # keep the 100 most recently recalled facts
+grammory.delete_idle(before=int(time.time()) - 180 * 86400)  # forget facts unused for 180 days
 ```
 
 Each `Memory` carries `created_at`, `updated_at` and `last_recalled_at` as epoch seconds, plus the `source` it came from, so they can be filtered on with Chroma `where` clauses (e.g. to prune facts that haven't been recalled in months).

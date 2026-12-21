@@ -310,6 +310,39 @@ def test_mark_recalled():
     assert times == {recalled: 99, other: 10}
 
 
+def test_prune_drops_the_least_recently_recalled():
+    clock = Clock(10)
+    grammory, _ = new_grammory(FakeKobold(), clock=clock)
+    old, mid, new = seed(grammory, BOB, "old", "mid", "new")
+    seed(grammory, ALICE, "alice's")
+    clock.t = 50
+    grammory.mark_recalled([old])  # recalled lately, so it stays
+    clock.t = 40
+    grammory.mark_recalled([new])
+
+    assert grammory.prune(BOB, 2) == 1
+    assert sorted(m.memory for m in grammory.get_all(BOB)) == ["new", "old"]
+    assert grammory.prune(BOB, 2) == 0
+    assert len(grammory.get_all(ALICE)) == 1
+    with pytest.raises(ValueError):
+        grammory.prune(BOB, -1)
+
+
+def test_delete_idle():
+    clock = Clock(100)
+    grammory, _ = new_grammory(FakeKobold(), clock=clock)
+    stale, recalled = seed(grammory, BOB, "stale", "recalled")
+    [alices] = seed(grammory, ALICE, "alice stale")
+    clock.t = 500
+    grammory.mark_recalled([recalled])
+    [fresh] = seed(grammory, BOB, "fresh")
+
+    assert grammory.delete_idle(before=400) == 2
+    assert sorted(m.memory for m in grammory.get_all(BOB)) == ["fresh", "recalled"]
+    assert grammory.get_all(ALICE) == []
+    assert grammory.delete_idle(before=400) == 0
+
+
 def test_search():
     grammory, _ = new_grammory(FakeKobold())
     seed(grammory, BOB, "bob is vegetarian and allergic to nuts", "bob plays guitar")
