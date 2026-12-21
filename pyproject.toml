@@ -5,9 +5,9 @@ description = "Grammar-constrained long-term memory for LLM chatbots, on KoboldC
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "chromadb>=1.5.9",
-    "pydantic>=2.13.5",
-    "requests>=2.32.5",
+    "chromadb>=1.5",
+    "pydantic>=2.0",
+    "requests>=2.32",
 ]
 
 [tool.pytest.ini_options]
