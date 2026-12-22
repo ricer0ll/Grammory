@@ -41,7 +41,7 @@ def test_knowledge_prompt_lists_whose_word_counts():
     assert build_knowledge_prompt(messages, ["alice", "bob"], date(2026, 12, 20)) == (
         "Today is Sunday, December 20, 2026.\n"
         "Conversation:\n"
-        "Miko: hi\n"
+        "Miko (bot): hi\n"
         "alice: base is at 5, 5\n"
         "Speakers: alice, bob"
     )

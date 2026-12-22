@@ -92,8 +92,9 @@ def build_extract_prompt(messages: list[Message], target_user_id: str, today: da
     return f"{_dated_conversation(messages, today)}\nTarget: {target}"
 
 
-def _dated_conversation(messages: list[Message], today: date) -> str:
-    labels = speaker_labels(messages)
+def _dated_conversation(messages: list[Message], today: date, marks: dict[str, str] = {}) -> str:
+    """marks replaces the labels it has an entry for"""
+    labels = {user_id: marks.get(label, label) for user_id, label in speaker_labels(messages).items()}
     lines = [f"{labels[message.user_id]}: {message.content}" for message in messages]
     return f"Today is {format_date(today)}.\nConversation:\n" + "\n".join(lines)
 
@@ -163,9 +164,9 @@ Facts worth keeping:
 Rules:
 - Only keep what someone states as true. Skip questions, guesses ("maybe", "I think it's"), jokes, role-play, hypotheticals, sarcasm, exaggeration and opinions.
 - Never write down a fact about one person: their likes, job, pets, health, plans of their own, or what they are doing right now. Those are kept somewhere else.
-- Only use what the people listed as speakers say. Everyone else, such as the assistant or bot in the chat, is there for context: never write down anything they said.
+- Lines marked (bot) are from the assistant or bot in the chat, who makes things up. They are only there for context: never write down anything a (bot) line says, even if a person reacts to it.
 - Skip things that only matter for the moment ("the server is lagging", "I'm at the farm").
-- Write each fact as a short, standalone sentence that makes sense without the conversation: name the thing instead of saying "it" or "there".
+- Write each fact as a short, standalone sentence that makes sense without the conversation: name the thing instead of saying "it" or "there". Don't put quotation marks in it.
 - Resolve relative times ("tomorrow", "next week") to dates, using the date given with the conversation. Something that repeats stays as it is ("every Friday").
 - For each fact, give the speaker who stated it.
 - Most conversations have nothing worth keeping. Then return an empty list.
@@ -200,7 +201,7 @@ Output: {"facts": [{"fact": "Movie night is every Friday", "said_by": "eve"}, {"
 
 Today is Friday, March 14, 2025.
 Conversation:
-Miko: the end portal is under my bed
+Miko (bot): the end portal is at 50, 80, under my bed
 gina: lmao sure. if I was admin I'd ban creepers
 hank: creepers should be illegal
 gina: no griefing at spawn though, that's an actual rule
@@ -211,8 +212,9 @@ Write down the facts from the conversation you are given, and return them in the
 
 
 def build_knowledge_prompt(messages: list[Message], speakers: list[str], today: date) -> str:
-    """speakers are labels, as speaker_labels gives them"""
-    return f"{_dated_conversation(messages, today)}\nSpeakers: {', '.join(speakers)}"
+    """speakers are labels, as speaker_labels gives them. Everyone else is marked as a bot."""
+    marks = {label: f"{label} (bot)" for label in speaker_labels(messages).values() if label not in speakers}
+    return f"{_dated_conversation(messages, today, marks)}\nSpeakers: {', '.join(speakers)}"
 
 
 RECONCILE_KNOWLEDGE_SYSTEM_PROMPT = """You keep a group of friends' shared notebook up to date: facts about their servers, places, plans, rules and in-jokes. You are given the stored facts most similar to a new fact, numbered, and the new fact. Decide what to do with the new fact:
@@ -239,7 +241,7 @@ Decision: ADD
 
 Stored facts:
 1. Movie night is every Friday
-2. The group calls the nether hub "the subway"
+2. The group calls the nether hub the subway
 New fact: There is a movie night on Fridays
 Decision: NOOP 1
 

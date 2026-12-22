@@ -201,7 +201,7 @@ def test_extract_knowledge_maps_names_back_to_user_ids():
     [req] = session.requests
     assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + EXTRACT_KNOWLEDGE_SYSTEM_PROMPT
     assert req["json"]["grammar"] == knowledge_grammar(["sam", "sam (2)"])  # Miko can't be named
-    assert req["json"]["prompt"].endswith("Miko: ok\nSpeakers: sam, sam (2)" + EOS_TOKEN)
+    assert req["json"]["prompt"].endswith("Miko (bot): ok\nSpeakers: sam, sam (2)" + EOS_TOKEN)
 
 
 def test_extract_knowledge_with_nobody_to_believe_makes_no_call():
