@@ -69,6 +69,25 @@ grammory.delete_idle(before=int(time.time()) - 180 * 86400)  # forget facts unus
 
 Each `Memory` carries `created_at`, `updated_at` and `last_recalled_at` as epoch seconds, plus the `source` it came from, so they can be filtered on with Chroma `where` clauses (e.g. to prune facts that haven't been recalled in months).
 
+## Knowledge base
+
+`KnowledgeBase` keeps facts that aren't about one person: places, plans, rules, shared projects, names for things. It's one base for the whole group, in a collection of its own, and works like the person memories: one LLM call per window extracts facts, and each is reconciled against the most similar stored ones.
+
+```python
+from grammory import KnowledgeBase
+
+knowledge = KnowledgeBase(client.create_collection(name="knowledge"), KoboldClient("http://127.0.0.1:5001"))
+
+# user_ids: whose word counts. Nothing the bot says is learned.
+changes = knowledge.add(messages, user_ids=["8f3a01"], source="discord")
+knowledge.search("where's the base?", n_results=3)   # closest first, each with its distance
+knowledge.get_all()                                  # oldest first
+knowledge.prune(500)                                 # delete, delete_idle and mark_recalled work as above
+knowledge.forget_speaker("8f3a01")                   # forget what only this person stated
+```
+
+Each `KnowledgeFact` lists who stated it as it now reads in `stated_by`: someone repeating a fact is added, and someone changing it replaces the others.
+
 ## Checking the prompt against a real model
 
 Unit tests use fakes. To see what a real model makes of the extraction prompt, run the cases in `tools/llmcases.py` against a live KoboldCpp:

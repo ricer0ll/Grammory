@@ -1,0 +1,74 @@
+import time
+from collections.abc import Callable, Iterable
+
+import chromadb
+
+
+class FactStore:
+    """What the person memories and the knowledge base do alike with their Chroma collection."""
+
+    def __init__(self, collection: chromadb.Collection, now: Callable[[], float] = time.time):
+        self.collection = collection
+        self.now = now
+
+    def delete(self, fact_id: str) -> None:
+        """Forget one fact. Raises KeyError if there's no such fact."""
+        self._require(fact_id)
+        self.collection.delete(ids=[fact_id])
+
+    def delete_idle(self, before: int) -> int:
+        """Forget every fact, whoever it's about, last recalled before this epoch time. A new fact
+        counts as recalled when it's added. Returns how many were deleted."""
+        ids = self.collection.get(where={"last_recalled_at": {"$lt": before}}, include=[])["ids"]
+        if ids:
+            self.collection.delete(ids=ids)
+        return len(ids)
+
+    def mark_recalled(self, fact_ids: Iterable[str]) -> None:
+        """Record that facts were used, e.g. put in a prompt. Unknown IDs are ignored."""
+        ids = list(dict.fromkeys(fact_ids))
+        if not ids:
+            return
+        now = int(self.now())
+        found = self.collection.get(ids=ids, include=[])["ids"]
+        if found:
+            self.collection.update(ids=found, metadatas=[{"last_recalled_at": now} for _ in found])
+
+    def _drop_least_recalled(self, facts: list, max_facts: int) -> int:
+        """Delete all but max_facts of facts, the least recently recalled first (the oldest first
+        among equals). Returns how many were deleted."""
+        if max_facts < 0:
+            raise ValueError("max_facts can't be negative")
+        if len(facts) <= max_facts:
+            return 0
+        keep_last = sorted(facts, key=lambda f: (f.last_recalled_at, f.created_at, f.id))
+        drop = [f.id for f in keep_last[: len(facts) - max_facts]]
+        self.collection.delete(ids=drop)
+        return len(drop)
+
+    def _require(self, fact_id: str) -> None:
+        if not self.collection.get(ids=[fact_id], include=[])["ids"]:
+            raise KeyError(fact_id)
+
+
+def new_times(now: float) -> dict[str, int]:
+    """The times a fact starts with. It counts as just recalled, so it isn't pruned straight away."""
+    return {"created_at": int(now), "updated_at": int(now), "last_recalled_at": int(now)}
+
+
+def find_exact(fact: str, stored: list[str]) -> int | None:
+    """The index of fact in stored, ignoring case, spacing and a final full stop."""
+    wanted = _normalize(fact)
+    for index, text in enumerate(stored):
+        if _normalize(text) == wanted:
+            return index
+    return None
+
+
+def _normalize(text: str) -> str:
+    return " ".join(text.lower().split()).rstrip(".")
+
+
+def as_int(value) -> int:
+    # facts stored before the metadata were epoch ints have a str timestamp: treat them as old
+    return value if isinstance(value, int) else 0

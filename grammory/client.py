@@ -1,12 +1,13 @@
 import logging
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 
 import chromadb
 
 from .dataclasses import Decision, Memory, MemoryChange, Message, SearchResults
 from .kobold import KoboldInterface
+from .store import FactStore, as_int, find_exact, new_times
 
 log = logging.getLogger(__name__)
 
@@ -15,7 +16,7 @@ DEFAULT_WINDOW_SIZE = 40
 DEFAULT_RECONCILE_CANDIDATES = 5
 
 
-class Grammory:
+class Grammory(FactStore):
     def __init__(
         self,
         collection: chromadb.Collection,
@@ -28,11 +29,10 @@ class Grammory:
             raise ValueError("window_size must be at least 1")
         if reconcile_candidates < 1:
             raise ValueError("reconcile_candidates must be at least 1")
-        self.collection = collection
+        super().__init__(collection, now)
         self.kobold_client = kobold_client
         self.window_size = window_size
         self.reconcile_candidates = reconcile_candidates
-        self.now = now
 
     def add_user_fact(
         self, messages: list[Message], user_ids: list[str] | None = None, source: str = ""
@@ -115,19 +115,11 @@ class Grammory:
         return MemoryChange(user_id, "NOOP", fact, memory_id=target.id)
 
     def _insert(self, user_id: str, text: str, source: str) -> str:
-        now = int(self.now())
         memory_id = str(uuid.uuid7())
         self.collection.add(
             ids=[memory_id],
             documents=[text],
-            metadatas=[{
-                "user_id": user_id,
-                "created_at": now,
-                "updated_at": now,
-                # a new fact counts as just recalled, so it isn't pruned as stale straight away
-                "last_recalled_at": now,
-                "source": source,
-            }],
+            metadatas=[{"user_id": user_id, "source": source, **new_times(self.now())}],
         )
         return memory_id
 
@@ -160,11 +152,6 @@ class Grammory:
         self._require(memory_id)
         self._rewrite(memory_id, text, None)
 
-    def delete(self, memory_id: str) -> None:
-        """Forget one fact. Raises KeyError if there's no such fact."""
-        self._require(memory_id)
-        self.collection.delete(ids=[memory_id])
-
     def delete_all(self, user_id: str) -> int:
         """Forget everything about a user. Returns how many facts were deleted."""
         ids = self.collection.get(where={"user_id": user_id}, include=[])["ids"]
@@ -175,55 +162,13 @@ class Grammory:
     def prune(self, user_id: str, max_facts: int) -> int:
         """Keep at most max_facts facts about a user, dropping the least recently recalled first
         (the oldest first among equals). Returns how many were deleted."""
-        if max_facts < 0:
-            raise ValueError("max_facts can't be negative")
-        memories = self.get_all(user_id)
-        if len(memories) <= max_facts:
-            return 0
-        keep_last = sorted(memories, key=lambda m: (m.last_recalled_at, m.created_at, m.id))
-        drop = [m.id for m in keep_last[: len(memories) - max_facts]]
-        self.collection.delete(ids=drop)
-        return len(drop)
-
-    def delete_idle(self, before: int) -> int:
-        """Forget every fact, whoever it's about, last recalled before this epoch time. A new fact
-        counts as recalled when it's added. Returns how many were deleted."""
-        ids = self.collection.get(where={"last_recalled_at": {"$lt": before}}, include=[])["ids"]
-        if ids:
-            self.collection.delete(ids=ids)
-        return len(ids)
-
-    def mark_recalled(self, memory_ids: Iterable[str]) -> None:
-        """Record that facts were used, e.g. put in a prompt. Unknown IDs are ignored."""
-        ids = list(dict.fromkeys(memory_ids))
-        if not ids:
-            return
-        now = int(self.now())
-        found = self.collection.get(ids=ids, include=[])["ids"]
-        if found:
-            self.collection.update(ids=found, metadatas=[{"last_recalled_at": now} for _ in found])
-
-    def _require(self, memory_id: str) -> None:
-        if not self.collection.get(ids=[memory_id], include=[])["ids"]:
-            raise KeyError(memory_id)
+        return self._drop_least_recalled(self.get_all(user_id), max_facts)
 
 
 def _exact_duplicate(fact: str, similar: list[Memory]) -> Decision | None:
     """A NOOP without asking kobold when the fact is already stored word for word."""
-    wanted = _normalize(fact)
-    for index, memory in enumerate(similar):
-        if _normalize(memory.memory) == wanted:
-            return Decision("NOOP", index)
-    return None
-
-
-def _normalize(text: str) -> str:
-    return " ".join(text.lower().split()).rstrip(".")
-
-
-def _as_int(value) -> int:
-    # facts stored before the metadata were epoch ints have a str timestamp: treat them as old
-    return value if isinstance(value, int) else 0
+    index = find_exact(fact, [m.memory for m in similar])
+    return None if index is None else Decision("NOOP", index)
 
 
 def _memory(id: str, document: str, metadata: dict, distance: float | None = None) -> Memory:
@@ -231,9 +176,9 @@ def _memory(id: str, document: str, metadata: dict, distance: float | None = Non
         id=id,
         user_id=metadata.get("user_id", ""),
         memory=document,
-        created_at=_as_int(metadata.get("created_at")),
-        updated_at=_as_int(metadata.get("updated_at")),
-        last_recalled_at=_as_int(metadata.get("last_recalled_at")),
+        created_at=as_int(metadata.get("created_at")),
+        updated_at=as_int(metadata.get("updated_at")),
+        last_recalled_at=as_int(metadata.get("last_recalled_at")),
         source=metadata.get("source", ""),
         distance=distance,
     )

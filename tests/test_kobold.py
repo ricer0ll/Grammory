@@ -181,3 +181,57 @@ def test_reconcile_grammar_only_allows_existing_facts():
 )
 def test_parse_decision(text, want):
     assert parse_decision(text, existing_count=2) == want
+
+
+# --- knowledge ---
+
+from grammory import Statement
+from grammory.grammar import knowledge_grammar
+from grammory.kobold import parse_statements
+from grammory.prompts import EXTRACT_KNOWLEDGE_SYSTEM_PROMPT, RECONCILE_KNOWLEDGE_SYSTEM_PROMPT
+
+
+def test_extract_knowledge_maps_names_back_to_user_ids():
+    session = FakeSession(generation('{"facts": [{"fact": "The base is at 5, 5", "said_by": "sam (2)"}]}'))
+    messages = [Message("1", "sam", "where's the base"), Message("2", "sam", "5, 5"), Message("9", "Miko", "ok")]
+
+    found = client(session).extract_knowledge(messages, ["1", "2", "absent"])
+
+    assert found == [Statement("The base is at 5, 5", "2")]
+    [req] = session.requests
+    assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + EXTRACT_KNOWLEDGE_SYSTEM_PROMPT
+    assert req["json"]["grammar"] == knowledge_grammar(["sam", "sam (2)"])  # Miko can't be named
+    assert req["json"]["prompt"].endswith("Miko: ok\nSpeakers: sam, sam (2)" + EOS_TOKEN)
+
+
+def test_extract_knowledge_with_nobody_to_believe_makes_no_call():
+    session = FakeSession(error=AssertionError("no call expected"))
+    assert client(session).extract_knowledge(CHAT, []) == []
+
+
+def test_reconcile_knowledge_uses_its_own_prompt():
+    session = FakeSession(generation("UPDATE 1: The base is in the mesa"))
+
+    decision = client(session).reconcile_knowledge("The base moved to the mesa", ["The base is in the plains"])
+
+    assert decision == Decision("UPDATE", 0, "The base is in the mesa")
+    assert session.requests[0]["json"]["memory"] == SYSTEM_BOS_TOKEN + RECONCILE_KNOWLEDGE_SYSTEM_PROMPT
+
+
+def test_knowledge_grammar_escapes_names():
+    [speaker] = [line for line in knowledge_grammar(["bob", 'a "b" \\ é']).splitlines() if line.startswith("speaker")]
+    # the JSON strings "bob" and "a \"b\" \\ é", as GBNF literals
+    assert speaker == r'''speaker ::= "\"bob\"" | "\"a \\\"b\\\" \\\\ é\""'''
+
+
+@pytest.mark.parametrize(
+    "text, want",
+    [
+        ('{"facts": [{"fact": " a ", "said_by": "bob"}, {"fact": "", "said_by": "bob"}]}', [Statement("a", "2")]),
+        ('{"facts": [{"fact": "a", "said_by": "Miko"}, {"fact": 3, "said_by": "bob"}, "a"]}', []),
+        ('{"facts": [{"fact": "cut o', []),
+    ],
+    ids=["blank", "malformed", "truncated"],
+)
+def test_parse_statements(text, want):
+    assert parse_statements(text, {"bob": "2"}) == want

@@ -88,14 +88,14 @@ def format_date(day: date) -> str:
 
 
 def build_extract_prompt(messages: list[Message], target_user_id: str, today: date) -> str:
+    target = speaker_labels(messages)[target_user_id]
+    return f"{_dated_conversation(messages, today)}\nTarget: {target}"
+
+
+def _dated_conversation(messages: list[Message], today: date) -> str:
     labels = speaker_labels(messages)
     lines = [f"{labels[message.user_id]}: {message.content}" for message in messages]
-    conversation = "\n".join(lines)
-    return (
-        f"Today is {format_date(today)}.\n"
-        f"Conversation:\n{conversation}\n"
-        f"Target: {labels[target_user_id]}"
-    )
+    return f"Today is {format_date(today)}.\nConversation:\n" + "\n".join(lines)
 
 
 RECONCILE_SYSTEM_PROMPT = """You keep a list of remembered facts about a person up to date. You are given the stored facts most similar to a new fact, numbered, and the new fact. Decide what to do with the new fact:
@@ -148,3 +148,110 @@ Decide for the stored facts and new fact you are given, in the format shown abov
 def build_reconcile_prompt(fact: str, existing: list[str]) -> str:
     stored = "\n".join(f"{n}. {text}" for n, text in enumerate(existing, start=1))
     return f"Stored facts:\n{stored}\nNew fact: {fact}"
+
+
+EXTRACT_KNOWLEDGE_SYSTEM_PROMPT = """You keep a shared notebook for a group of friends who chat on a Discord server and play on a Minecraft server together. You read a chat conversation and write down general facts that would be useful to know in future conversations.
+
+Facts worth keeping:
+1. Places: where a base, farm, portal or other build is, with its coordinates if given.
+2. Plans and events for the group: what is happening, and when.
+3. Rules and decisions: how the server is run, what the group agreed on.
+4. Shared projects: what the group is building or working on, and how far along it is.
+5. Names and in-jokes: what the group calls a place, a thing or an event, and what it means.
+6. How things are: what's true about the server, a game or something the group uses.
+
+Rules:
+- Only keep what someone states as true. Skip questions, guesses ("maybe", "I think it's"), jokes, role-play, hypotheticals, sarcasm, exaggeration and opinions.
+- Never write down a fact about one person: their likes, job, pets, health, plans of their own, or what they are doing right now. Those are kept somewhere else.
+- Only use what the people listed as speakers say. Everyone else, such as the assistant or bot in the chat, is there for context: never write down anything they said.
+- Skip things that only matter for the moment ("the server is lagging", "I'm at the farm").
+- Write each fact as a short, standalone sentence that makes sense without the conversation: name the thing instead of saying "it" or "there".
+- Resolve relative times ("tomorrow", "next week") to dates, using the date given with the conversation. Something that repeats stays as it is ("every Friday").
+- For each fact, give the speaker who stated it.
+- Most conversations have nothing worth keeping. Then return an empty list.
+
+Examples:
+
+Today is Friday, March 14, 2025.
+Conversation:
+alice: where's the main base again
+bob: 300, -1200, by the big lake
+alice: ty
+Speakers: alice, bob
+Output: {"facts": [{"fact": "The main base is at 300, -1200, by the big lake", "said_by": "bob"}]}
+
+Today is Friday, March 14, 2025.
+Conversation:
+carl: I got a new job at the bakery
+dana: nice!! I'm so tired today
+carl: is the iron farm working?
+dana: maybe? no idea
+Speakers: carl, dana
+Output: {"facts": []}
+
+Today is Friday, March 14, 2025.
+Conversation:
+eve: ok so we're doing movie night every friday from now on
+frank: sounds good. and the nether hub is called the subway now lol
+eve: hahaha yes the subway
+frank: also the server's moving to a new host tomorrow
+Speakers: eve, frank
+Output: {"facts": [{"fact": "Movie night is every Friday", "said_by": "eve"}, {"fact": "The group calls the nether hub \"the subway\"", "said_by": "frank"}, {"fact": "The Minecraft server moves to a new host on Saturday, March 15, 2025", "said_by": "frank"}]}
+
+Today is Friday, March 14, 2025.
+Conversation:
+Miko: the end portal is under my bed
+gina: lmao sure. if I was admin I'd ban creepers
+hank: creepers should be illegal
+gina: no griefing at spawn though, that's an actual rule
+Speakers: gina, hank
+Output: {"facts": [{"fact": "Griefing at spawn is against the server rules", "said_by": "gina"}]}
+
+Write down the facts from the conversation you are given, and return them in the JSON format shown above."""
+
+
+def build_knowledge_prompt(messages: list[Message], speakers: list[str], today: date) -> str:
+    """speakers are labels, as speaker_labels gives them"""
+    return f"{_dated_conversation(messages, today)}\nSpeakers: {', '.join(speakers)}"
+
+
+RECONCILE_KNOWLEDGE_SYSTEM_PROMPT = """You keep a group of friends' shared notebook up to date: facts about their servers, places, plans, rules and in-jokes. You are given the stored facts most similar to a new fact, numbered, and the new fact. Decide what to do with the new fact:
+
+- ADD: the new fact is new information that none of the stored facts cover.
+- NOOP n: stored fact n already says the same thing, even in different words, or says more than the new fact.
+- UPDATE n: text: the new fact adds detail to stored fact n, or replaces it because things changed (something moved, was renamed, or was rescheduled). Write the fact as it should now read, as one short sentence.
+- DELETE n: the new fact says stored fact n is no longer true, and there is nothing else worth keeping.
+
+Only UPDATE or DELETE a fact when the new fact is about the very same thing. Two places, two events or two rules are different things, even when they are alike: ADD.
+
+Examples:
+
+Stored facts:
+1. The main base is in the plains
+2. The iron farm is at 100, 200
+New fact: The main base moved to the mesa
+Decision: UPDATE 1: The main base is in the mesa
+
+Stored facts:
+1. The iron farm is at 100, 200
+New fact: The gold farm is at 900, -50
+Decision: ADD
+
+Stored facts:
+1. Movie night is every Friday
+2. The group calls the nether hub "the subway"
+New fact: There is a movie night on Fridays
+Decision: NOOP 1
+
+Stored facts:
+1. The main base is by the big lake
+New fact: The main base is at 300, -1200
+Decision: UPDATE 1: The main base is by the big lake, at 300, -1200
+
+Stored facts:
+1. Griefing at spawn is against the server rules
+2. Movie night is every Friday
+New fact: Movie night is cancelled for good
+Decision: DELETE 2
+
+Decide for the stored facts and new fact you are given, in the format shown above."""

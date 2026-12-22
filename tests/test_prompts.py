@@ -1,7 +1,7 @@
 from datetime import date
 
 from grammory import Message
-from grammory.prompts import build_extract_prompt, format_date, speaker_labels
+from grammory.prompts import build_extract_prompt, build_knowledge_prompt, format_date, speaker_labels
 
 
 def test_prompt_uses_names_not_ids():
@@ -33,3 +33,15 @@ def test_same_names_are_told_apart():
 
 def test_format_date_has_no_leading_zero():
     assert format_date(date(2026, 3, 5)) == "Thursday, March 5, 2026"
+
+
+def test_knowledge_prompt_lists_whose_word_counts():
+    messages = [Message("9", "Miko", "hi"), Message("1", "alice", "base is at 5, 5")]
+
+    assert build_knowledge_prompt(messages, ["alice", "bob"], date(2026, 12, 20)) == (
+        "Today is Sunday, December 20, 2026.\n"
+        "Conversation:\n"
+        "Miko: hi\n"
+        "alice: base is at 5, 5\n"
+        "Speakers: alice, bob"
+    )

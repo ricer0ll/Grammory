@@ -1,0 +1,155 @@
+import uuid
+
+import chromadb
+import pytest
+
+from grammory import Decision, KnowledgeBase, KoboldError, Message, Statement
+from fakekobold import FakeKobold
+
+ALICE, BOB, MIKO = "1", "2", "discord:9"
+
+
+class Clock:
+    t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def new_base(kobold=None, window_size=40, clock=None) -> KnowledgeBase:
+    collection = chromadb.Client().create_collection(name=f"test_{uuid.uuid4().hex}")
+    return KnowledgeBase(collection, kobold or FakeKobold(), window_size=window_size, now=clock or Clock())
+
+
+CHAT = [
+    Message(ALICE, "alice", "where's the base"),
+    Message(MIKO, "Miko", "no idea"),
+    Message(BOB, "bob", "in the plains"),
+]
+
+
+def learn(base, fact, stated_by=BOB, decision=None, source="discord"):
+    base.kobold_client.statements = [Statement(fact, stated_by)]
+    base.kobold_client.decisions = [decision] if decision else []
+    [change] = base.add(CHAT, [ALICE, BOB], source=source)
+    return change
+
+
+def test_first_fact_is_added_without_reconciling():
+    kobold = FakeKobold()
+    base = new_base(kobold)
+
+    change = learn(base, "The base is in the plains")
+
+    assert (change.action, change.new, change.stated_by) == ("ADD", "The base is in the plains", BOB)
+    assert kobold.calls == [(CHAT, [ALICE, BOB])]  # Miko's line is context, her word doesn't count
+    assert kobold.reconcile_calls == []
+    [fact] = base.get_all()
+    assert (fact.id, fact.fact, fact.source, fact.stated_by) == (change.knowledge_id, change.new, "discord", [BOB])
+    assert fact.created_at == fact.updated_at == fact.last_recalled_at == 1000
+
+
+def test_one_call_per_window_with_a_speaker_in_it():
+    kobold = FakeKobold()
+    base = new_base(kobold, window_size=1)
+
+    base.add(CHAT, [ALICE, BOB, "absent"])
+
+    assert [user_ids for _, user_ids in kobold.calls] == [[ALICE], [BOB]]
+
+
+def test_update_replaces_the_wording_and_who_stated_it():
+    clock = Clock()
+    kobold = FakeKobold()
+    base = new_base(kobold, clock=clock)
+    learn(base, "The base is in the plains")
+    clock.t = 2000
+
+    change = learn(base, "The base moved to the mesa", ALICE,
+                   Decision("UPDATE", 0, "The base is in the mesa"), source="minecraft")
+
+    assert (change.action, change.old, change.new) == ("UPDATE", "The base is in the plains", "The base is in the mesa")
+    assert kobold.reconcile_calls == [("The base moved to the mesa", ["The base is in the plains"])]
+    [fact] = base.get_all()
+    assert (fact.fact, fact.source, fact.stated_by) == ("The base is in the mesa", "minecraft", [ALICE])
+    assert (fact.created_at, fact.updated_at) == (1000, 2000)
+
+
+def test_repeating_a_fact_adds_the_speaker():
+    kobold = FakeKobold()
+    base = new_base(kobold)
+    learn(base, "The base is in the plains")
+
+    assert learn(base, "the base is in the plains.", ALICE).action == "NOOP"
+    assert learn(base, "the base is in the plains", ALICE).action == "NOOP"
+    assert kobold.reconcile_calls == []  # word for word, so kobold isn't asked
+    learn(base, "Our base is on the plains", "3", Decision("NOOP", 0))
+
+    [fact] = base.get_all()
+    assert fact.stated_by == [BOB, ALICE, "3"]
+    assert fact.source == "discord"
+
+
+def test_delete_drops_the_stale_fact():
+    base = new_base()
+    learn(base, "Movie night is every Friday")
+
+    change = learn(base, "Movie night is cancelled for good", decision=Decision("DELETE", 0))
+
+    assert (change.action, change.old) == ("DELETE", "Movie night is every Friday")
+    assert base.get_all() == []
+
+
+def test_extraction_failure_stores_nothing_and_raises():
+    base = new_base(FakeKobold(error=KoboldError("down")))
+    with pytest.raises(KoboldError):
+        base.add(CHAT, [ALICE])
+    assert base.get_all() == []
+
+
+def test_search_gives_distances():
+    base = new_base()
+    learn(base, "The base is in the plains")
+    learn(base, "Movie night is every Friday")
+
+    [closest] = base.search("Movie night is every Friday", n_results=1)
+
+    assert closest.fact == "Movie night is every Friday"
+    assert closest.distance == pytest.approx(0, abs=1e-3)
+    assert len(base.search("anything", n_results=10)) == 2
+
+
+def test_forget_speaker_only_deletes_what_nobody_else_said():
+    base = new_base()
+    learn(base, "The base is in the plains", BOB)
+    learn(base, "Movie night is every Friday", BOB)
+    learn(base, "Movie night is every Friday", ALICE)
+    learn(base, "Griefing is not allowed", ALICE)
+
+    assert base.forget_speaker(BOB) == 1
+
+    assert [(k.fact, k.stated_by) for k in base.get_all()] == [
+        ("Movie night is every Friday", [ALICE]),
+        ("Griefing is not allowed", [ALICE]),
+    ]
+    assert base.forget_speaker(BOB) == 0
+
+
+def test_prune_mark_recalled_and_delete():
+    clock = Clock()
+    base = new_base(clock=clock)
+    ids = []
+    for fact in ("The base is in the plains", "Movie night is every Friday", "Griefing is not allowed"):
+        ids.append(learn(base, fact).knowledge_id)
+        clock.t += 100
+    base.mark_recalled([ids[0], "missing"])
+
+    assert base.prune(2) == 1
+    assert [k.id for k in base.get_all()] == [ids[0], ids[2]]
+    assert base.prune(2) == 0
+
+    base.delete(ids[2])
+    with pytest.raises(KeyError):
+        base.delete(ids[2])
+    assert base.delete_idle(1301) == 1
+    assert base.get_all() == []

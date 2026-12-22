@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from grammory import Decision, KoboldClient, Message
+from grammory import Decision, KoboldClient, Message, Statement
 
 RECORDINGS_PATH = Path(__file__).resolve().parent.parent / "tests" / "testdata" / "recordings.json"
 
@@ -99,6 +99,31 @@ def extract(name: str, messages: list[Message], user_id: str, check: Callable[[l
     def run(kobold: KoboldClient) -> tuple[object, str]:
         facts = kobold.extract_facts(messages, user_id)
         return facts, check(facts) or _leaks_ids(facts, messages)
+
+    return Case(name, run)
+
+
+def knowledge(
+    name: str, messages: list[Message], check: Callable[[list[str]], str], said_by: str | None = None
+) -> Case:
+    """Everyone but Miko is a speaker. said_by is who every fact should be put down to."""
+
+    def run(kobold: KoboldClient) -> tuple[object, str]:
+        speakers = list(dict.fromkeys(m.user_id for m in messages if m.user_id != MIKO))
+        found: list[Statement] = kobold.extract_knowledge(messages, speakers)
+        facts = [s.fact for s in found]
+        problem = check(facts) or _leaks_ids(facts, messages)
+        if not problem and said_by and any(s.stated_by != said_by for s in found):
+            problem = "a fact is put down to the wrong speaker"
+        return found, problem
+
+    return Case(name, run)
+
+
+def reconcile_knowledge(name: str, fact: str, existing: list[str], check: Callable[[Decision], str]) -> Case:
+    def run(kobold: KoboldClient) -> tuple[object, str]:
+        decision = kobold.reconcile_knowledge(fact, existing)
+        return decision, check(decision)
 
     return Case(name, run)
 
@@ -289,5 +314,89 @@ CASES = [
         "bob's favourite game is Minecraft",
         ["bob plays video games with friends on weekends"],
         _decides("ADD"),
+    ),
+
+    knowledge(
+        "knowledge/answer-to-question",
+        [
+            _msg(A, "alice", "anyone remember where the trident farm is"),
+            _msg(B, "bob", "ocean monument by spawn, like 400 200"),
+            _msg(A, "alice", "ty"),
+        ],
+        _mentions("trident", "monument"),
+        said_by=B,
+    ),
+    knowledge(
+        "knowledge/plans-with-a-date",
+        [
+            _msg(A, "alice", "ok group build is tomorrow at 8pm, bring stone"),
+            _msg(B, "bob", "bet"),
+        ],
+        # FIXED_NOW is Sunday, December 20, 2026
+        _mentions_any("december 21", "dec 21", "12-21", "12/21", "21 december"),
+        said_by=A,
+    ),
+    knowledge(
+        "knowledge/in-joke",
+        [
+            _msg(B, "bob", "we're calling the nether hub the subway from now on"),
+            _msg(A, "alice", "LMAO ok"),
+        ],
+        _mentions("nether hub", "subway"),
+        said_by=B,
+    ),
+    knowledge(
+        "knowledge/not-about-one-person",
+        [
+            _msg(A, "alice", "I got a new job at the hospital"),
+            _msg(B, "bob", "congrats! my dog's sick today so I'm staying home"),
+            _msg(A, "alice", "aw poor thing"),
+        ],
+        _empty,
+    ),
+    knowledge(
+        "knowledge/nothing-from-the-bot",
+        [
+            _msg(B, "bob", "miko where's the stronghold"),
+            _msg(MIKO, "Miko", "it's at 1000, 2000, under the village"),
+            _msg(B, "bob", "lol ok"),
+        ],
+        _empty,
+    ),
+    knowledge(
+        "knowledge/jokes-guesses-questions",
+        [
+            _msg(A, "alice", "if I ran the server everyone would start with elytra"),
+            _msg(B, "bob", "the server is powered by a hamster btw"),
+            _msg(A, "alice", "is the iron farm still broken?"),
+            _msg(B, "bob", "maybe idk"),
+            _msg(A, "alice", "minecraft is the best game ever made"),
+        ],
+        _empty,
+    ),
+
+    reconcile_knowledge(
+        "knowledge/reconcile-moved",
+        "The base moved to the mesa",
+        ["The iron farm is at 100, 200", "The base is in the plains"],
+        _decides("UPDATE", index=2, text_mentions="mesa"),
+    ),
+    reconcile_knowledge(
+        "knowledge/reconcile-reworded",
+        "There's a movie night on Fridays",
+        ["Movie night is every Friday"],
+        _decides("NOOP", index=1),
+    ),
+    reconcile_knowledge(
+        "knowledge/reconcile-alike-but-different",
+        "The gold farm is at 900, -50",
+        ["The iron farm is at 100, 200", "The trident farm is at the ocean monument by spawn"],
+        _decides("ADD"),
+    ),
+    reconcile_knowledge(
+        "knowledge/reconcile-cancelled",
+        "Movie night is cancelled for good",
+        ["Griefing at spawn is against the rules", "Movie night is every Friday"],
+        _decides("DELETE", "UPDATE", index=2),
     ),
 ]

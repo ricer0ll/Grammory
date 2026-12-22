@@ -8,14 +8,18 @@ from datetime import date
 import requests
 from pydantic import ValidationError
 
-from .dataclasses import Decision, Message
-from .grammar import FACTS_GRAMMAR, reconcile_grammar
+from .dataclasses import Decision, Message, Statement
+from .grammar import FACTS_GRAMMAR, knowledge_grammar, reconcile_grammar
 from .models import TextCompletionRequest, TextCompletionResponse
 from .prompts import (
     EXTRACT_FACTS_SYSTEM_PROMPT,
+    EXTRACT_KNOWLEDGE_SYSTEM_PROMPT,
+    RECONCILE_KNOWLEDGE_SYSTEM_PROMPT,
     RECONCILE_SYSTEM_PROMPT,
     build_extract_prompt,
+    build_knowledge_prompt,
     build_reconcile_prompt,
+    speaker_labels,
 )
 
 log = logging.getLogger(__name__)
@@ -45,6 +49,16 @@ class KoboldInterface(ABC):
         """Decide what to do with a new fact given the most similar stored facts: add it, update
         or delete one of them, or nothing. Decision.index points into existing."""
 
+    @abstractmethod
+    def extract_knowledge(self, messages: list[Message], user_ids: list[str]) -> list[Statement]:
+        """Extract facts that aren't about one person from a conversation: only ones stated by the
+        people in user_ids, the other messages being context. Returns [] when there's nothing to
+        learn."""
+
+    @abstractmethod
+    def reconcile_knowledge(self, fact: str, existing: list[str]) -> Decision:
+        """reconcile, for facts that aren't about one person."""
+
 
 class KoboldClient(KoboldInterface):
     def __init__(
@@ -67,13 +81,27 @@ class KoboldClient(KoboldInterface):
         text = self.generate(EXTRACT_FACTS_SYSTEM_PROMPT, prompt, FACTS_GRAMMAR)
         return parse_facts(text)
 
+    def extract_knowledge(self, messages: list[Message], user_ids: list[str]) -> list[Statement]:
+        labels = speaker_labels(messages)
+        speakers = {labels[user_id]: user_id for user_id in user_ids if user_id in labels}
+        if not speakers:
+            return []
+
+        prompt = build_knowledge_prompt(messages, list(speakers), self._conversation_date(messages))
+        text = self.generate(EXTRACT_KNOWLEDGE_SYSTEM_PROMPT, prompt, knowledge_grammar(list(speakers)))
+        return parse_statements(text, speakers)
+
     def reconcile(self, fact: str, existing: list[str]) -> Decision:
+        return self._decide(RECONCILE_SYSTEM_PROMPT, fact, existing)
+
+    def reconcile_knowledge(self, fact: str, existing: list[str]) -> Decision:
+        return self._decide(RECONCILE_KNOWLEDGE_SYSTEM_PROMPT, fact, existing)
+
+    def _decide(self, system: str, fact: str, existing: list[str]) -> Decision:
         if not existing:
             return Decision("ADD")
         prompt = build_reconcile_prompt(fact, existing)
-        text = self.generate(
-            RECONCILE_SYSTEM_PROMPT, prompt, reconcile_grammar(len(existing)), RECONCILE_MAX_LENGTH
-        )
+        text = self.generate(system, prompt, reconcile_grammar(len(existing)), RECONCILE_MAX_LENGTH)
         return parse_decision(text, len(existing))
 
     def generate(self, system: str, prompt: str, grammar: str, max_length: int | None = None) -> str:
@@ -113,7 +141,26 @@ class KoboldClient(KoboldInterface):
 
 
 def parse_facts(text: str) -> list[str]:
-    """Read {"facts": [...]} from the model. The grammar makes this valid JSON unless the output
+    """Read {"facts": [...]} from the model."""
+    return [fact.strip() for fact in _facts_list(text) if isinstance(fact, str) and fact.strip()]
+
+
+def parse_statements(text: str, speakers: dict[str, str]) -> list[Statement]:
+    """Read {"facts": [{"fact": ..., "said_by": ...}, ...]} from the model. speakers maps the names
+    it can use to user_ids."""
+    statements = []
+    for item in _facts_list(text):
+        fact = item.get("fact") if isinstance(item, dict) else None
+        speaker = speakers.get(item.get("said_by")) if isinstance(item, dict) else None
+        if not isinstance(fact, str) or speaker is None:
+            log.warning("kobold gave a malformed statement: %r", item)
+        elif fact.strip():
+            statements.append(Statement(fact.strip(), speaker))
+    return statements
+
+
+def _facts_list(text: str) -> list:
+    """The "facts" list in the model's output. The grammar makes this valid JSON unless the output
     was cut short, which a retry won't fix, so malformed output is logged and gives no facts."""
     try:
         data = json.loads(text)
@@ -125,7 +172,7 @@ def parse_facts(text: str) -> list[str]:
     if not isinstance(facts, list):
         log.warning("kobold output has no facts list: %r", text[:200])
         return []
-    return [fact.strip() for fact in facts if isinstance(fact, str) and fact.strip()]
+    return facts
 
 
 _DECISION = re.compile(r"(ADD)|(NOOP|DELETE) (\d+)|(UPDATE) (\d+): (.+)", re.DOTALL)

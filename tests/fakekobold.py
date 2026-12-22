@@ -1,4 +1,4 @@
-from grammory import Decision, KoboldInterface, Message
+from grammory import Decision, KoboldInterface, Message, Statement
 
 
 class FakeKobold(KoboldInterface):
@@ -10,12 +10,14 @@ class FakeKobold(KoboldInterface):
         decisions: list[Decision] | None = None,
         error: Exception | None = None,
         reconcile_error: Exception | None = None,
+        statements: list[Statement] | None = None,
     ):
         self.facts = facts or {}
         self.decisions = list(decisions or [])
         self.error = error
         self.reconcile_error = reconcile_error
-        self.calls: list[tuple[list[Message], str]] = []
+        self.statements = statements or []
+        self.calls: list[tuple[list[Message], str | list[str]]] = []
         self.reconcile_calls: list[tuple[str, list[str]]] = []
 
     def extract_facts(self, messages: list[Message], user_id: str) -> list[str]:
@@ -29,3 +31,12 @@ class FakeKobold(KoboldInterface):
         if self.reconcile_error:
             raise self.reconcile_error
         return self.decisions.pop(0) if self.decisions else Decision("ADD")
+
+    def extract_knowledge(self, messages: list[Message], user_ids: list[str]) -> list[Statement]:
+        self.calls.append((list(messages), user_ids))
+        if self.error:
+            raise self.error
+        return list(self.statements)
+
+    def reconcile_knowledge(self, fact: str, existing: list[str]) -> Decision:
+        return self.reconcile(fact, existing)
