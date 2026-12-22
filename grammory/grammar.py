@@ -30,13 +30,19 @@ def reconcile_grammar(existing_count: int) -> str:
     ])
 
 
-def knowledge_grammar(speakers: list[str]) -> str:
-    """GBNF for {"facts": [{"fact": string, "said_by": speaker, "importance": 1-3}, ...]}. Only the given speakers can
+# What a fact that isn't about one person is about
+GROUP = "the group"
+
+
+def knowledge_grammar(speakers: list[str], people: list[str] = ()) -> str:
+    """GBNF for {"facts": [{"fact": string, "said_by": speaker, "about": person or GROUP, "importance": 1-3}, ...]}. Only the given speakers can
     be named, so nothing the assistant said can be passed off as someone's statement."""
     return "\n".join([
+        r"""about ::= "\"about\"" space ":" space (speaker | other) space""",
         _CHAR,
-        r"""fact ::= "{" space "\"fact\"" space ":" space string "," space said-by "," space importance "}" space""",
+        r"""fact ::= "{" space "\"fact\"" space ":" space string "," space said-by "," space about "," space importance "}" space""",
         _IMPORTANCE,
+        _speaker_rule([GROUP, *people], "other"),
         _ROOT,
         r"""said-by ::= "\"said_by\"" space ":" space speaker space""",
         _SPACE,
@@ -61,12 +67,12 @@ def episodes_grammar(speakers: list[str]) -> str:
 
 
 # Free text on one line, without the brackets a chat prompt may use for its own notes
-IMPRESSION_GRAMMAR = r"root ::= [^\n\[\]]+"
+LINE_GRAMMAR = r"root ::= [^\n\[\]]+"
 
 
-def _speaker_rule(speakers: list[str]) -> str:
+def _speaker_rule(speakers: list[str], rule: str = "speaker") -> str:
     # each speaker as a JSON string, escaped again for a GBNF literal
     names = " | ".join(
         '"' + json.dumps(name, ensure_ascii=False).replace("\\", "\\\\").replace('"', '\\"') + '"' for name in speakers
     )
-    return f"speaker ::= {names}"
+    return f"{rule} ::= {names}"

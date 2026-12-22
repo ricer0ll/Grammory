@@ -13,6 +13,7 @@ class FakeKobold(KoboldInterface):
         statements: list[Statement] | None = None,
         episodes: list[Episode] | None = None,
         description: str = "",
+        note: str = "",
     ):
         self.facts = facts or {}
         self.decisions = list(decisions or [])
@@ -21,6 +22,8 @@ class FakeKobold(KoboldInterface):
         self.statements = statements or []
         self.episodes = episodes or []
         self.description = description
+        self.note = note
+        self.searches: list[tuple[str, str]] = []
         self.described: list[tuple[list[Message], list[str], str | None]] = []
         self.calls: list[tuple[list[Message], str | list[str]]] = []
         self.reconcile_calls: list[tuple[str, list[str]]] = []
@@ -37,8 +40,11 @@ class FakeKobold(KoboldInterface):
             raise self.reconcile_error
         return self.decisions.pop(0) if self.decisions else Decision("ADD")
 
-    def extract_knowledge(self, messages: list[Message], user_ids: list[str]) -> list[Statement]:
+    def extract_knowledge(
+        self, messages: list[Message], user_ids: list[str], people: dict[str, str] | None = None
+    ) -> list[Statement]:
         self.calls.append((list(messages), user_ids))
+        self.people = people
         if self.error:
             raise self.error
         return list(self.statements)
@@ -57,3 +63,9 @@ class FakeKobold(KoboldInterface):
         if self.error:
             raise self.error
         return self.description
+
+    def sum_up_search(self, query: str, results: str) -> str:
+        self.searches.append((query, results))
+        if self.error:
+            raise self.error
+        return self.note

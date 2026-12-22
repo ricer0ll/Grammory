@@ -7,7 +7,7 @@ import chromadb
 
 from .dataclasses import DEFAULT_IMPORTANCE, Decision, Fact, Memory, MemoryChange, Message, SearchResults
 from .kobold import KoboldInterface
-from .store import FactStore, as_int, find_exact, importance_of, new_times
+from .store import FactStore, as_int, find_exact, importance_of, join_ids, new_times, split_ids
 from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
@@ -72,7 +72,16 @@ class Grammory(FactStore):
 
         return [self._reconcile(user_id, fact, source) for user_id, fact in extracted]
 
-    def _reconcile(self, user_id: str, learned: Fact, source: str) -> MemoryChange:
+    def add_hearsay(self, user_id: str, fact: Fact, told_by: str, source: str = "") -> MemoryChange:
+        """Remember something somebody else, told_by, said about a user.
+
+        It's reconciled like the user's own facts, except that it never changes one of those: what
+        would update or delete a fact the user stated is added next to it. The user saying it
+        themselves later makes it their own.
+        """
+        return self._reconcile(user_id, fact, source, told_by)
+
+    def _reconcile(self, user_id: str, learned: Fact, source: str, told_by: str = "") -> MemoryChange:
         fact = learned.text
         similar = self._similar(user_id, fact)
         decision = _exact_duplicate(fact, similar)
@@ -82,10 +91,12 @@ class Grammory(FactStore):
             else:
                 decision = Decision("ADD")
 
-        change = self._apply(user_id, learned, source, decision, similar)
+        if told_by and decision.action in ("UPDATE", "DELETE") and not similar[decision.index].told_by:
+            decision = Decision("ADD")
+        change = self._apply(user_id, learned, source, decision, similar, told_by)
         log.info(
-            "reconcile user=%s fact=%r -> %s memory=%s old=%r new=%r",
-            user_id, fact, change.action, change.memory_id, change.old, change.new,
+            "reconcile user=%s fact=%r told_by=%s -> %s memory=%s old=%r new=%r",
+            user_id, fact, told_by or "themselves", change.action, change.memory_id, change.old, change.new,
         )
         return change
 
@@ -101,17 +112,17 @@ class Grammory(FactStore):
         ]
 
     def _apply(
-        self, user_id: str, learned: Fact, source: str, decision: Decision, similar: list[Memory]
+        self, user_id: str, learned: Fact, source: str, decision: Decision, similar: list[Memory], told_by: str
     ) -> MemoryChange:
         fact = learned.text
         if decision.action == "ADD":
-            memory_id = self._insert(user_id, fact, source, learned.importance)
+            memory_id = self._insert(user_id, fact, source, learned.importance, told_by)
             return MemoryChange(user_id, "ADD", fact, memory_id=memory_id, new=fact)
 
         target = similar[decision.index]
         importance = max(target.importance, learned.importance)
         if decision.action == "UPDATE":
-            self._rewrite(target.id, decision.text, source, importance)
+            self._rewrite(target.id, decision.text, source, importance, told_by)
             return MemoryChange(
                 user_id, "UPDATE", fact, memory_id=target.id, old=target.memory, new=decision.text
             )
@@ -120,22 +131,33 @@ class Grammory(FactStore):
             return MemoryChange(user_id, "DELETE", fact, memory_id=target.id, old=target.memory)
         # hearing it again keeps it in mind, as recalling it does
         self.mark_recalled([target.id])
-        if importance != target.importance:
-            self.collection.update(ids=[target.id], metadatas=[{"importance": importance}])
+        # someone's own word is worth more than any hearsay of it
+        tellers = list(dict.fromkeys([*target.told_by, told_by])) if told_by and target.told_by else []
+        if importance != target.importance or tellers != target.told_by:
+            self.collection.update(
+                ids=[target.id], metadatas=[{"importance": importance, "told_by": join_ids(tellers)}]
+            )
         return MemoryChange(user_id, "NOOP", fact, memory_id=target.id)
 
-    def _insert(self, user_id: str, text: str, source: str, importance: int = DEFAULT_IMPORTANCE) -> str:
+    def _insert(
+        self, user_id: str, text: str, source: str, importance: int = DEFAULT_IMPORTANCE, told_by: str = ""
+    ) -> str:
         memory_id = str(uuid.uuid7())
         self.collection.add(
             ids=[memory_id],
             documents=[text],
-            metadatas=[{"user_id": user_id, "source": source, "importance": importance, **new_times(self.now())}],
+            metadatas=[{
+                "user_id": user_id, "source": source, "importance": importance, "told_by": told_by,
+                **new_times(self.now()),
+            }],
         )
         return memory_id
 
-    def _rewrite(self, memory_id: str, text: str, source: str | None, importance: int | None = None) -> None:
+    def _rewrite(
+        self, memory_id: str, text: str, source: str | None, importance: int | None = None, told_by: str = ""
+    ) -> None:
         now = int(self.now())
-        metadata: dict = {"updated_at": now, "last_recalled_at": now}
+        metadata: dict = {"updated_at": now, "last_recalled_at": now, "told_by": told_by}
         if source:
             metadata["source"] = source
         if importance:
@@ -171,7 +193,9 @@ class Grammory(FactStore):
         """
         if not messages:
             return None
-        facts = sorted(self.get_all(user_id), key=lambda m: (-m.importance, -m.updated_at))[:IMPRESSION_FACTS]
+        # hearsay stays out of it, so the person who told it can still have it forgotten
+        own = [m for m in self.get_all(user_id) if not m.told_by]
+        facts = sorted(own, key=lambda m: (-m.importance, -m.updated_at))[:IMPRESSION_FACTS]
         previous = self.impression(user_id)
         text = self.kobold_client.describe(
             messages[-IMPRESSION_MESSAGES:], [m.memory for m in facts], previous.memory if previous else None
@@ -210,6 +234,22 @@ class Grammory(FactStore):
             self.collection.delete(ids=ids)
         return len(ids)
 
+    def forget_teller(self, user_id: str) -> int:
+        """Forget the hearsay only this person told, and that they told the rest. Returns how many facts
+        were deleted."""
+        found = self.collection.get(include=["metadatas"])
+        only_theirs = []
+        for id, metadata in zip(found["ids"], found["metadatas"]):
+            tellers = split_ids(metadata.get("told_by", ""))
+            if tellers == [user_id]:
+                only_theirs.append(id)
+            elif user_id in tellers:
+                rest = [other for other in tellers if other != user_id]
+                self.collection.update(ids=[id], metadatas=[{"told_by": join_ids(rest)}])
+        if only_theirs:
+            self.collection.delete(ids=only_theirs)
+        return len(only_theirs)
+
     def prune(self, user_id: str, max_facts: int) -> int:
         """Keep at most max_facts facts about a user, dropping the least recently recalled first
         (trivia sooner, what matters a lot later, the oldest first among equals). Returns how many were deleted."""
@@ -236,5 +276,6 @@ def _memory(id: str, document: str, metadata: dict, distance: float | None = Non
         last_recalled_at=as_int(metadata.get("last_recalled_at")),
         source=metadata.get("source", ""),
         importance=importance_of(metadata),
+        told_by=split_ids(metadata.get("told_by", "")),
         distance=distance,
     )

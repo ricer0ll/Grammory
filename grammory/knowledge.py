@@ -2,14 +2,15 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
+from datetime import date
 
 import chromadb
 
-from .client import DEFAULT_RECONCILE_CANDIDATES
-from .dataclasses import Decision, Episode, KnowledgeChange, KnowledgeFact, Message, Statement
+from .client import DEFAULT_RECONCILE_CANDIDATES, Grammory
+from .dataclasses import Decision, Episode, Fact, KnowledgeChange, KnowledgeFact, Message, Statement
 from .prompts import format_date
 from .kobold import KoboldInterface
-from .store import FactStore, as_int, find_exact, importance_of, new_times
+from .store import FactStore, as_int, find_exact, importance_of, join_ids, new_times, split_ids
 from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
@@ -17,10 +18,16 @@ log = logging.getLogger(__name__)
 # Messages summed up into episodes at a time: more than for facts, since only the gist is kept
 EPISODE_WINDOW_SIZE = 100
 
+# What new facts are compared with: only other facts
+_FACTS = {"kind": {"$nin": ["episode", "web"]}}
+
 
 class KnowledgeBase(FactStore):
     """Facts a group shares that aren't about one person: places, plans, rules, names for things.
-    There's one base for everyone. Give it its own collection, apart from Grammory's."""
+    There's one base for everyone. Give it its own collection, apart from Grammory's.
+
+    memories is where facts people state about somebody else go, as hearsay. Without it they're
+    dropped."""
 
     def __init__(
         self,
@@ -29,6 +36,7 @@ class KnowledgeBase(FactStore):
         window_size: int = DEFAULT_WINDOW_SIZE,
         reconcile_candidates: int = DEFAULT_RECONCILE_CANDIDATES,
         now: Callable[[], float] = time.time,
+        memories: Grammory | None = None,
     ):
         if window_size < 1:
             raise ValueError("window_size must be at least 1")
@@ -38,8 +46,15 @@ class KnowledgeBase(FactStore):
         self.kobold_client = kobold_client
         self.window_size = window_size
         self.reconcile_candidates = reconcile_candidates
+        self.memories = memories
 
-    def add(self, messages: list[Message], user_ids: list[str], source: str = "") -> list[KnowledgeChange]:
+    def add(
+        self,
+        messages: list[Message],
+        user_ids: list[str],
+        source: str = "",
+        people: dict[str, str] | None = None,
+    ) -> list[KnowledgeChange]:
         """Learn general facts from a conversation and fold them into what's stored.
 
         messages is the conversation in order, with every speaker in it. It's read in windows of
@@ -51,6 +66,10 @@ class KnowledgeBase(FactStore):
         them, the same way Grammory.add_user_fact does. source is kept on the facts added or
         updated.
 
+        What someone states about somebody else is kept with that person's memories, as hearsay (see
+        Grammory.add_hearsay). That can be the other people in user_ids and anyone in people, which
+        maps the names used for them in the conversation to user_ids.
+
         Returns what happened to each extracted fact. Raises KoboldError if kobold fails; the batch
         can then be retried, as with add_user_fact.
         """
@@ -58,8 +77,45 @@ class KnowledgeBase(FactStore):
         for window, speakers in windows(messages, self.window_size):
             targets = [user_id for user_id in dict.fromkeys(user_ids) if user_id in speakers]
             if targets:
-                statements.extend(self.kobold_client.extract_knowledge(window, targets))
-        return [self._reconcile(statement, source) for statement in statements]
+                statements.extend(self.kobold_client.extract_knowledge(window, targets, people))
+
+        changes = []
+        for statement in statements:
+            if statement.about is None:
+                changes.append(self._reconcile(statement, source))
+            # what people say about themselves is Grammory.add_user_fact's to learn
+            elif self.memories and statement.about != statement.stated_by:
+                changes.append(self._add_hearsay(self.memories, statement, source))
+        return changes
+
+    def _add_hearsay(self, memories: Grammory, statement: Statement, source: str) -> KnowledgeChange:
+        fact = Fact(statement.fact, statement.importance)
+        change = memories.add_hearsay(statement.about, fact, statement.stated_by, source)
+        return KnowledgeChange(
+            change.action, statement.fact, statement.stated_by,
+            knowledge_id=change.memory_id, old=change.old, new=change.new, about=statement.about,
+        )
+
+    def add_web(self, query: str, results: str, searched_on: date, source: str = "") -> KnowledgeFact | None:
+        """Note what a web search found out, dated, if that's worth keeping. One kobold call.
+
+        Notes are kept, searched, pruned and deleted with the facts, as trivia, but no fact is ever
+        compared with one, so the web can't change what people said. Searching for the same thing
+        again replaces the note. Raises KoboldError if kobold fails.
+        """
+        text = self.kobold_client.sum_up_search(query, results)
+        if not text:
+            log.info("nothing worth keeping from searching %r", query)
+            return None
+        key = " ".join(query.lower().split())
+        self.collection.delete(where={"$and": [{"kind": "web"}, {"query": key}]})
+
+        fact = f"Looked up on {format_date(searched_on)}: {text}"
+        metadata = {"kind": "web", "query": key, "source": source, "stated_by": "", "importance": 1, **new_times(self.now())}
+        fact_id = str(uuid.uuid7())
+        self.collection.add(ids=[fact_id], documents=[fact], metadatas=[metadata])
+        log.info("web note %r id=%s", fact, fact_id)
+        return _knowledge(fact_id, fact, metadata)
 
     def add_episodes(self, messages: list[Message], user_ids: list[str], source: str = "") -> list[KnowledgeFact]:
         """Write down what happened in a conversation, if it's worth remembering, dated by when the
@@ -80,7 +136,7 @@ class KnowledgeBase(FactStore):
         added = []
         for episode, text in found:
             metadata = {
-                "kind": "episode", "source": source, "stated_by": _join(episode.people),
+                "kind": "episode", "source": source, "stated_by": join_ids(episode.people),
                 "importance": episode.importance, **new_times(self.now()),
             }
             fact_id = str(uuid.uuid7())
@@ -92,7 +148,7 @@ class KnowledgeBase(FactStore):
     def _reconcile(self, statement: Statement, source: str) -> KnowledgeChange:
         fact = statement.fact
         # what happened stays as it was, whatever is learned later
-        similar = self._search(fact, self.reconcile_candidates, {"kind": {"$ne": "episode"}})
+        similar = self._search(fact, self.reconcile_candidates, _FACTS)
         stored = [k.fact for k in similar]
         duplicate = find_exact(fact, stored)
         if duplicate is not None:
@@ -120,7 +176,7 @@ class KnowledgeBase(FactStore):
                 ids=[change.knowledge_id],
                 documents=[statement.fact],
                 metadatas=[{
-                    "source": source, "stated_by": _join([statement.stated_by]),
+                    "source": source, "stated_by": join_ids([statement.stated_by]),
                     "importance": statement.importance, **new_times(self.now()),
                 }],
             )
@@ -135,7 +191,7 @@ class KnowledgeBase(FactStore):
             now = int(self.now())
             metadata = {
                 "updated_at": now, "last_recalled_at": now, "importance": importance,
-                "stated_by": _join([statement.stated_by]),
+                "stated_by": join_ids([statement.stated_by]),
             }
             if source:
                 metadata["source"] = source
@@ -153,7 +209,7 @@ class KnowledgeBase(FactStore):
         return change
 
     def search(self, query: str, n_results: int = 3) -> list[KnowledgeFact]:
-        """The facts and episodes closest to query, closest first."""
+        """The facts, episodes and web notes closest to query, closest first."""
         return self._search(query, n_results, None)
 
     def _search(self, query: str, n_results: int, where: dict | None) -> list[KnowledgeFact]:
@@ -175,8 +231,8 @@ class KnowledgeBase(FactStore):
         return sorted(facts, key=lambda k: (k.created_at, k.id))
 
     def forget_speaker(self, user_id: str) -> int:
-        """Forget every fact only this person stated and every episode they're in, and that they
-        stated the other facts. Returns how many were deleted."""
+        """Forget every fact only this person stated, the hearsay they told and every episode they're
+        in, and that they stated the other facts. Returns how many were deleted."""
         only_theirs = []
         for fact in self.get_all():
             if fact.stated_by == [user_id] or (fact.kind == "episode" and user_id in fact.stated_by):
@@ -185,7 +241,8 @@ class KnowledgeBase(FactStore):
                 self._set_stated_by(fact.id, [other for other in fact.stated_by if other != user_id])
         if only_theirs:
             self.collection.delete(ids=only_theirs)
-        return len(only_theirs)
+        hearsay = self.memories.forget_teller(user_id) if self.memories else 0
+        return len(only_theirs) + hearsay
 
     def prune(self, max_facts: int) -> int:
         """Keep at most max_facts facts, dropping the least recently recalled first (trivia sooner,
@@ -193,12 +250,7 @@ class KnowledgeBase(FactStore):
         return self._drop_least_recalled(self.get_all(), max_facts)
 
     def _set_stated_by(self, fact_id: str, user_ids: list[str]) -> None:
-        self.collection.update(ids=[fact_id], metadatas=[{"stated_by": _join(user_ids)}])
-
-
-# Chroma metadata values are plain scalars here, so the user_ids are kept as one string
-def _join(user_ids: list[str]) -> str:
-    return "\n".join(user_ids)
+        self.collection.update(ids=[fact_id], metadatas=[{"stated_by": join_ids(user_ids)}])
 
 
 def _knowledge(id: str, document: str, metadata: dict, distance: float | None = None) -> KnowledgeFact:
@@ -211,6 +263,6 @@ def _knowledge(id: str, document: str, metadata: dict, distance: float | None = 
         source=metadata.get("source", ""),
         importance=importance_of(metadata),
         kind=metadata.get("kind", "fact"),
-        stated_by=[user_id for user_id in metadata.get("stated_by", "").split("\n") if user_id],
+        stated_by=split_ids(metadata.get("stated_by", "")),
         distance=distance,
     )

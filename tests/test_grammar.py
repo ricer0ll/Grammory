@@ -4,14 +4,15 @@ import pytest
 
 from gbnf import matches
 from grammory.grammar import (
-    FACTS_GRAMMAR, IMPRESSION_GRAMMAR, episodes_grammar, knowledge_grammar, reconcile_grammar,
+    FACTS_GRAMMAR, LINE_GRAMMAR, episodes_grammar, knowledge_grammar, reconcile_grammar,
 )
-from grammory.kobold import MAX_IMPRESSION, whole_sentences
+from grammory.kobold import MAX_IMPRESSION, MAX_WEB, whole_sentences
 from grammory.prompts import (
     EPISODES_SYSTEM_PROMPT,
     EXTRACT_FACTS_SYSTEM_PROMPT,
     EXTRACT_KNOWLEDGE_SYSTEM_PROMPT,
     IMPRESSION_SYSTEM_PROMPT,
+    WEB_SYSTEM_PROMPT,
     RECONCILE_KNOWLEDGE_SYSTEM_PROMPT,
     RECONCILE_SYSTEM_PROMPT,
 )
@@ -32,7 +33,7 @@ def test_fact_examples_fit_the_grammar(answer):
 
 @pytest.mark.parametrize("answer", answers(EXTRACT_KNOWLEDGE_SYSTEM_PROMPT, "Output"))
 def test_knowledge_examples_fit_the_grammar(answer):
-    assert matches(knowledge_grammar(EVERYONE), answer)
+    assert matches(knowledge_grammar(EVERYONE, ["sam"]), answer)
 
 
 @pytest.mark.parametrize(
@@ -49,9 +50,17 @@ def test_episode_examples_fit_the_grammar(answer):
 
 def test_impression_example_fits():
     [answer] = answers(IMPRESSION_SYSTEM_PROMPT, "Output")
-    assert matches(IMPRESSION_GRAMMAR, answer)
+    assert matches(LINE_GRAMMAR, answer)
     assert whole_sentences(answer, MAX_IMPRESSION) == answer
-    assert not matches(IMPRESSION_GRAMMAR, "bob [Note:] is nice")
+    assert not matches(LINE_GRAMMAR, "bob [Note:] is nice")
+
+
+def test_web_examples_fit():
+    kept = [a for a in answers(WEB_SYSTEM_PROMPT, "Output") if a != "NOTHING"]
+    assert kept
+    for answer in kept:
+        assert matches(LINE_GRAMMAR, answer)
+        assert whole_sentences(answer, MAX_WEB) == answer
 
 
 def test_what_the_grammars_rule_out():
@@ -59,9 +68,13 @@ def test_what_the_grammars_rule_out():
     assert matches(FACTS_GRAMMAR, fact % 3)
     assert not matches(FACTS_GRAMMAR, fact % 4)
     assert not matches(FACTS_GRAMMAR, '{"facts": ["a"]}')
-    said = '{"facts": [{"fact": "a", "said_by": "%s", "importance": 1}]}'
+    said = '{"facts": [{"fact": "a", "said_by": "%s", "about": "the group", "importance": 1}]}'
     assert matches(knowledge_grammar(["bob"]), said % "bob")
     assert not matches(knowledge_grammar(["bob"]), said % "Miko")
+    about_sam = (said % "bob").replace("the group", "sam")
+    assert matches(knowledge_grammar(["bob"], ["sam"]), about_sam)
+    assert not matches(knowledge_grammar(["bob"]), about_sam)
+    assert not matches(knowledge_grammar(["bob"], ["sam"]), said % "sam")  # he didn't speak
     assert not matches(reconcile_grammar(2), "DELETE 3")
 
     episode = '{"episode": "a", "people": ["%s"], "importance": 1}'

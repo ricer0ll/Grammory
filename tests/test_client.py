@@ -480,3 +480,73 @@ def test_forgetting_an_impression():
     grammory.update_impression(BOBS, BOB)
     assert grammory.delete_all(BOB) == 2
     assert collection.count() == 0
+
+
+# --- hearsay ---
+
+CARL = "3"
+
+
+def hear(grammory, text, told_by=ALICE, decision=None):
+    grammory.kobold_client.decisions = [decision] if decision else []
+    return grammory.add_hearsay(BOB, Fact(text), told_by, source="discord")
+
+
+def say(grammory, text, decision=None):
+    grammory.kobold_client.facts = {BOB: [text]}
+    grammory.kobold_client.decisions = [decision] if decision else []
+    [change] = grammory.add_user_fact(BOBS, user_ids=[BOB])
+    return change
+
+
+def known(grammory):
+    return [(m.memory, m.told_by) for m in grammory.get_all(BOB)]
+
+
+@pytest.mark.parametrize("decision", [Decision("UPDATE", 0, "bob lives in Texas"), Decision("DELETE", 0)])
+def test_hearsay_never_changes_what_the_person_said(decision):
+    grammory, _ = new_grammory(FakeKobold())
+    say(grammory, "bob lives in Ohio")
+
+    assert hear(grammory, "bob lives in Ohio").action == "NOOP"
+    assert known(grammory) == [("bob lives in Ohio", [])]
+    assert hear(grammory, "bob moved to Texas", decision=decision).action == "ADD"
+    assert known(grammory) == [("bob lives in Ohio", []), ("bob moved to Texas", [ALICE])]
+
+
+def test_hearsay_changes_other_hearsay():
+    grammory, _ = new_grammory(FakeKobold())
+    hear(grammory, "bob is moving")
+    hear(grammory, "bob is moving", told_by=CARL)
+    assert known(grammory) == [("bob is moving", [ALICE, CARL])]
+
+    hear(grammory, "bob moved", told_by=CARL, decision=Decision("UPDATE", 0, "bob moved to Texas"))
+    assert known(grammory) == [("bob moved to Texas", [CARL])]
+    assert hear(grammory, "bob didn't move", decision=Decision("DELETE", 0)).action == "DELETE"
+    assert known(grammory) == []
+
+
+def test_saying_it_themselves_makes_it_their_own():
+    grammory, _ = new_grammory(FakeKobold())
+    hear(grammory, "bob got a job")
+    assert say(grammory, "bob got a job").action == "NOOP"
+    assert known(grammory) == [("bob got a job", [])]
+
+    hear(grammory, "bob has a dog", decision=Decision("ADD"))
+    say(grammory, "bob has two dogs", Decision("UPDATE", 0, "bob has two dogs"))
+    assert ("bob has two dogs", []) in known(grammory)
+
+
+def test_forget_teller():
+    grammory, _ = new_grammory(FakeKobold(description="bob is bob."))
+    say(grammory, "bob lives in Ohio")
+    hear(grammory, "bob got a job", decision=Decision("ADD"))
+    hear(grammory, "bob has a dog", decision=Decision("ADD"))
+    hear(grammory, "bob has a dog", told_by=CARL)
+
+    # impressions leave hearsay out, so they don't have to be forgotten with it
+    grammory.update_impression(BOBS, BOB)
+    assert grammory.kobold_client.described[0][1] == ["bob lives in Ohio"]
+
+    assert grammory.forget_teller(ALICE) == 1
+    assert known(grammory) == [("bob lives in Ohio", []), ("bob has a dog", [CARL])]

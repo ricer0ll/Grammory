@@ -102,6 +102,22 @@ knowledge.forget_speaker("8f3a01")                   # forget what only this per
 
 Each `KnowledgeFact` lists who stated it as it now reads in `stated_by`: someone repeating a fact is added, and someone changing it replaces the others.
 
+### What people say about each other
+
+Given a `Grammory` as `memories`, the same LLM call also picks up news somebody tells about somebody else ("sam got a new job", said by alice). It's kept with that person's memories as hearsay, with who told it in `Memory.told_by`:
+
+```python
+knowledge = KnowledgeBase(collection, kobold, memories=grammory)
+# people: names used in the conversation for people who don't speak in it, to their user_ids
+knowledge.add(messages, user_ids=["8f3a01"], source="discord", people={"sam": "77c2"})
+```
+
+Hearsay never updates or deletes what the person said themselves, and becomes their own once they say it. `forget_speaker` also forgets the hearsay that person told.
+
+### Web searches
+
+`add_web(query, results, searched_on)` keeps a short, dated note of what a web search found, if it will still be useful in a few weeks. Notes have `kind` set to `"web"` and count as trivia. No fact is ever compared with one, so a search can't change what people said; searching for the same thing again replaces the note.
+
 ### Episodes
 
 `add_episodes` writes down what happened in a conversation, if it's worth remembering, as at most two dated entries for every 100 messages: "On Sunday, December 20, 2026: ...". They're kept, searched, pruned and deleted with the facts, with `kind` set to `"episode"` and the people involved in `stated_by`.

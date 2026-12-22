@@ -9,19 +9,22 @@ import requests
 from pydantic import ValidationError
 
 from .dataclasses import DEFAULT_IMPORTANCE, MAX_IMPORTANCE, MIN_IMPORTANCE, Decision, Episode, Fact, Message, Statement
-from .grammar import FACTS_GRAMMAR, IMPRESSION_GRAMMAR, episodes_grammar, knowledge_grammar, reconcile_grammar
+from .grammar import FACTS_GRAMMAR, GROUP, LINE_GRAMMAR, episodes_grammar, knowledge_grammar, reconcile_grammar
 from .models import TextCompletionRequest, TextCompletionResponse
 from .prompts import (
     EPISODES_SYSTEM_PROMPT,
     EXTRACT_FACTS_SYSTEM_PROMPT,
     EXTRACT_KNOWLEDGE_SYSTEM_PROMPT,
     IMPRESSION_SYSTEM_PROMPT,
+    NOTHING,
     RECONCILE_KNOWLEDGE_SYSTEM_PROMPT,
     RECONCILE_SYSTEM_PROMPT,
+    WEB_SYSTEM_PROMPT,
     build_episodes_prompt,
     build_extract_prompt,
     build_impression_prompt,
     build_knowledge_prompt,
+    build_web_prompt,
     build_reconcile_prompt,
     speaker_labels,
 )
@@ -38,6 +41,9 @@ RECONCILE_MAX_LENGTH = 120
 IMPRESSION_MAX_LENGTH = 160
 # Characters of an impression that are kept, cut at the end of a sentence
 MAX_IMPRESSION = 400
+WEB_MAX_LENGTH = 120
+# The same for what came out of a web search
+MAX_WEB = 300
 
 
 class KoboldError(Exception):
@@ -57,10 +63,13 @@ class KoboldInterface(ABC):
         or delete one of them, or nothing. Decision.index points into existing."""
 
     @abstractmethod
-    def extract_knowledge(self, messages: list[Message], user_ids: list[str]) -> list[Statement]:
-        """Extract facts that aren't about one person from a conversation: only ones stated by the
-        people in user_ids, the other messages being context. Returns [] when there's nothing to
-        learn."""
+    def extract_knowledge(
+        self, messages: list[Message], user_ids: list[str], people: dict[str, str] | None = None
+    ) -> list[Statement]:
+        """Extract facts from a conversation that aren't about who states them: general ones, and
+        ones about somebody else, which can be the speakers and anyone in people (the names used for
+        them in the conversation, to their user_ids). Only ones stated by the people in user_ids, the
+        other messages being context. Returns [] when there's nothing to learn."""
 
     @abstractmethod
     def reconcile_knowledge(self, fact: str, existing: list[str]) -> Decision:
@@ -75,6 +84,11 @@ class KoboldInterface(ABC):
     def describe(self, messages: list[Message], facts: list[str], previous: str | None) -> str:
         """Describe who the person who sent messages is, in 2-3 sentences, from what they said, the
         facts known about them and the previous description. Empty if the model gave none."""
+
+    @abstractmethod
+    def sum_up_search(self, query: str, results: str) -> str:
+        """What a web search found out that's still worth knowing in weeks, in 1-2 sentences. Empty
+        if that's nothing."""
 
 
 class KoboldClient(KoboldInterface):
@@ -98,15 +112,20 @@ class KoboldClient(KoboldInterface):
         text = self.generate(EXTRACT_FACTS_SYSTEM_PROMPT, prompt, FACTS_GRAMMAR)
         return parse_facts(text)
 
-    def extract_knowledge(self, messages: list[Message], user_ids: list[str]) -> list[Statement]:
+    def extract_knowledge(
+        self, messages: list[Message], user_ids: list[str], people: dict[str, str] | None = None
+    ) -> list[Statement]:
         labels = speaker_labels(messages)
         speakers = {labels[user_id]: user_id for user_id in user_ids if user_id in labels}
         if not speakers:
             return []
 
-        prompt = build_knowledge_prompt(messages, list(speakers), self._conversation_date(messages))
-        text = self.generate(EXTRACT_KNOWLEDGE_SYSTEM_PROMPT, prompt, knowledge_grammar(list(speakers)))
-        return parse_statements(text, speakers)
+        # a speaker's own label wins over someone else's name
+        others = {name: user_id for name, user_id in (people or {}).items() if name not in labels.values()}
+        prompt = build_knowledge_prompt(messages, list(speakers), self._conversation_date(messages), list(others))
+        grammar = knowledge_grammar(list(speakers), list(others))
+        text = self.generate(EXTRACT_KNOWLEDGE_SYSTEM_PROMPT, prompt, grammar)
+        return parse_statements(text, speakers, others)
 
     def reconcile(self, fact: str, existing: list[str]) -> Decision:
         return self._decide(RECONCILE_SYSTEM_PROMPT, fact, existing)
@@ -126,8 +145,14 @@ class KoboldClient(KoboldInterface):
 
     def describe(self, messages: list[Message], facts: list[str], previous: str | None) -> str:
         prompt = build_impression_prompt(messages, facts, previous)
-        text = self.generate(IMPRESSION_SYSTEM_PROMPT, prompt, IMPRESSION_GRAMMAR, IMPRESSION_MAX_LENGTH)
+        text = self.generate(IMPRESSION_SYSTEM_PROMPT, prompt, LINE_GRAMMAR, IMPRESSION_MAX_LENGTH)
         return whole_sentences(text, MAX_IMPRESSION)
+
+    def sum_up_search(self, query: str, results: str) -> str:
+        text = self.generate(WEB_SYSTEM_PROMPT, build_web_prompt(query, results), LINE_GRAMMAR, WEB_MAX_LENGTH)
+        if text.strip().rstrip(".").upper() == NOTHING:
+            return ""
+        return whole_sentences(text, MAX_WEB)
 
     def _decide(self, system: str, fact: str, existing: list[str]) -> Decision:
         if not existing:
@@ -189,9 +214,13 @@ def _importance(item: dict) -> int:
     return value if value in range(MIN_IMPORTANCE, MAX_IMPORTANCE + 1) else DEFAULT_IMPORTANCE
 
 
-def parse_statements(text: str, speakers: dict[str, str]) -> list[Statement]:
-    """Read {"facts": [{"fact": ..., "said_by": ..., "importance": ...}, ...]} from the model. speakers maps the names
-    it can use to user_ids."""
+def parse_statements(
+    text: str, speakers: dict[str, str], others: dict[str, str] | None = None
+) -> list[Statement]:
+    """Read {"facts": [{"fact": ..., "said_by": ..., "about": ..., "importance": ...}, ...]} from the
+    model. speakers maps the names it can use to user_ids, and others those of people who didn't
+    speak."""
+    people = {**(others or {}), **speakers}
     statements = []
     for item in _facts_list(text):
         fact = item.get("fact") if isinstance(item, dict) else None
@@ -199,7 +228,7 @@ def parse_statements(text: str, speakers: dict[str, str]) -> list[Statement]:
         if not isinstance(fact, str) or speaker is None:
             log.warning("kobold gave a malformed statement: %r", item)
         elif fact.strip():
-            statements.append(Statement(fact.strip(), speaker, _importance(item)))
+            statements.append(Statement(fact.strip(), speaker, _importance(item), people.get(item.get("about"))))
     return statements
 
 

@@ -1,10 +1,10 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 
 import chromadb
 import pytest
 
-from grammory import Decision, Episode, KnowledgeBase, KoboldError, Message, Statement
+from grammory import Decision, Episode, Grammory, KnowledgeBase, KoboldError, Message, Statement
 from fakekobold import FakeKobold
 
 ALICE, BOB, MIKO = "1", "2", "discord:9"
@@ -17,9 +17,14 @@ class Clock:
         return self.t
 
 
-def new_base(kobold=None, window_size=40, clock=None) -> KnowledgeBase:
-    collection = chromadb.Client().create_collection(name=f"test_{uuid.uuid4().hex}")
-    return KnowledgeBase(collection, kobold or FakeKobold(), window_size=window_size, now=clock or Clock())
+def new_collection():
+    return chromadb.Client().create_collection(name=f"test_{uuid.uuid4().hex}")
+
+
+def new_base(kobold=None, window_size=40, clock=None, memories=None) -> KnowledgeBase:
+    return KnowledgeBase(
+        new_collection(), kobold or FakeKobold(), window_size=window_size, now=clock or Clock(), memories=memories
+    )
 
 
 CHAT = [
@@ -203,3 +208,58 @@ def test_episode_failure_stores_nothing_and_raises():
     with pytest.raises(KoboldError):
         base.add_episodes(CHAT, [ALICE])
     assert base.get_all() == []
+
+
+def test_what_people_say_about_others_goes_to_their_memories():
+    kobold = FakeKobold(statements=[
+        Statement("The base is in the plains", BOB),
+        Statement("alice got a job", BOB, 3, about=ALICE),
+        Statement("bob likes tea", BOB, about=BOB),  # add_user_fact's to learn
+    ])
+    memories = Grammory(new_collection(), kobold)
+    base = new_base(kobold, memories=memories)
+
+    changes = base.add(CHAT, [ALICE, BOB], source="discord", people={"Al": ALICE})
+
+    assert kobold.people == {"Al": ALICE}
+    assert [(c.fact, c.about) for c in changes] == [("The base is in the plains", None), ("alice got a job", ALICE)]
+    assert [k.fact for k in base.get_all()] == ["The base is in the plains"]
+    [memory] = memories.get_all(ALICE)
+    assert memory.id == changes[1].knowledge_id
+    assert (memory.memory, memory.told_by, memory.importance, memory.source) == ("alice got a job", [BOB], 3, "discord")
+    assert memories.get_all(BOB) == []
+
+    # forgetting what bob said covers it
+    assert base.forget_speaker(BOB) == 2
+    assert memories.get_all(ALICE) == []
+
+
+def test_without_memories_facts_about_people_are_dropped():
+    base = new_base(FakeKobold(statements=[Statement("alice got a job", BOB, about=ALICE)]))
+    assert base.add(CHAT, [ALICE, BOB]) == []
+    assert base.get_all() == []
+
+
+def test_web_notes():
+    kobold = FakeKobold(note="Axolotls live 10 to 15 years.")
+    base = new_base(kobold)
+    day = date(2026, 12, 22)
+
+    note = base.add_web("Axolotl  age", "results", day, source="discord")
+
+    assert kobold.searches == [("Axolotl  age", "results")]
+    assert (note.fact, note.kind) == ("Looked up on Tuesday, December 22, 2026: Axolotls live 10 to 15 years.", "web")
+    assert (note.stated_by, note.importance, note.source) == ([], 1, "discord")
+
+    # what people say is never compared with it, nor changes it
+    assert learn(base, "Axolotls live forever").action == "ADD"
+    assert kobold.reconcile_calls == []
+
+    kobold.note = "Axolotls live 12 years."
+    again = base.add_web("axolotl age", "newer", day)
+    assert [k.id for k in base.get_all() if k.kind == "web"] == [again.id]
+
+    kobold.note = ""  # nothing worth keeping: what was known stays
+    assert base.add_web("axolotl age", "ads", day) is None
+    assert len(base.get_all()) == 2
+    assert base.forget_speaker(ALICE) == 0

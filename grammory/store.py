@@ -91,5 +91,14 @@ def as_int(value) -> int:
     return value if isinstance(value, int) else 0
 
 
+# Chroma metadata values are plain scalars here, so lists of user_ids are kept as one string
+def join_ids(user_ids: list[str]) -> str:
+    return "\n".join(user_ids)
+
+
+def split_ids(joined: str) -> list[str]:
+    return [user_id for user_id in joined.split("\n") if user_id]
+
+
 def importance_of(metadata: dict) -> int:
     return metadata.get("importance", DEFAULT_IMPORTANCE)

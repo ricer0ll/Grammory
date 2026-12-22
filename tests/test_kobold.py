@@ -201,7 +201,24 @@ def test_extract_knowledge_maps_names_back_to_user_ids():
     [req] = session.requests
     assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + EXTRACT_KNOWLEDGE_SYSTEM_PROMPT
     assert req["json"]["grammar"] == knowledge_grammar(["sam", "sam (2)"])  # Miko can't be named
-    assert req["json"]["prompt"].endswith("Miko (bot): ok\nSpeakers: sam, sam (2)" + EOS_TOKEN)
+    assert req["json"]["prompt"].endswith("Miko (bot): ok\nSpeakers: sam, sam (2)\nPeople: sam, sam (2)" + EOS_TOKEN)
+
+
+def test_extract_knowledge_tells_who_a_fact_is_about():
+    answer = '{"facts": [%s]}' % ", ".join(
+        '{"fact": "%s", "said_by": "sam", "about": "%s", "importance": 2}' % f
+        for f in (("a", "the group"), ("b", "Rob"), ("c", "sam"), ("d", "bob"))
+    )
+    session = FakeSession(generation(answer))
+    messages = [Message("1", "sam", "Rob moved"), Message("2", "bob", "nice")]
+
+    # bob is a speaker, so his name stays his
+    found = client(session).extract_knowledge(messages, ["1", "2"], {"Rob": "7", "bob": "8"})
+
+    assert [(f.fact, f.about) for f in found] == [("a", None), ("b", "7"), ("c", "1"), ("d", "2")]
+    [req] = session.requests
+    assert req["json"]["grammar"] == knowledge_grammar(["sam", "bob"], ["Rob"])
+    assert req["json"]["prompt"].endswith("Speakers: sam, bob\nPeople: sam, bob, Rob" + EOS_TOKEN)
 
 
 def test_extract_knowledge_with_nobody_to_believe_makes_no_call():
@@ -240,7 +257,7 @@ def test_parse_statements(text, want):
 # --- episodes and impressions ---
 
 from grammory import Episode
-from grammory.grammar import IMPRESSION_GRAMMAR, episodes_grammar
+from grammory.grammar import LINE_GRAMMAR, episodes_grammar
 from grammory.kobold import IMPRESSION_MAX_LENGTH, parse_episodes, whole_sentences
 from grammory.prompts import EPISODES_SYSTEM_PROMPT, IMPRESSION_SYSTEM_PROMPT, MAX_LINE
 
@@ -273,7 +290,7 @@ def test_describe():
 
     [req] = session.requests
     assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + IMPRESSION_SYSTEM_PROMPT
-    assert (req["json"]["grammar"], req["json"]["max_length"]) == (IMPRESSION_GRAMMAR, IMPRESSION_MAX_LENGTH)
+    assert (req["json"]["grammar"], req["json"]["max_length"]) == (LINE_GRAMMAR, IMPRESSION_MAX_LENGTH)
     assert req["json"]["prompt"] == (
         BOS_TOKEN + "Person: bob\nFacts:\n- bob is a nurse\nDescribed before: bob is quiet.\n"
         "Latest messages:\nwoof\nnight shift again" + EOS_TOKEN
@@ -289,3 +306,24 @@ def test_describe():
 )
 def test_whole_sentences(text, want):
     assert whole_sentences(text, 12) == want
+
+
+# --- web searches ---
+
+from grammory.kobold import WEB_MAX_LENGTH
+from grammory.prompts import MAX_WEB_TEXT, WEB_SYSTEM_PROMPT
+
+
+def test_sum_up_search():
+    session = FakeSession(generation("Axolotls live 10 to 15 years. They ar"))
+
+    assert client(session).sum_up_search("axolotl\nage", "a  b\n" + "x" * 3000) == "Axolotls live 10 to 15 years."
+
+    [req] = session.requests
+    assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + WEB_SYSTEM_PROMPT
+    assert (req["json"]["grammar"], req["json"]["max_length"]) == (LINE_GRAMMAR, WEB_MAX_LENGTH)
+    assert req["json"]["prompt"] == (
+        BOS_TOKEN + "Searched for: axolotl age\nText: a b " + "x" * (MAX_WEB_TEXT - 4) + EOS_TOKEN
+    )
+    for nothing in ("NOTHING", " NOTHING.", "Nothing"):
+        assert client(FakeSession(generation(nothing))).sum_up_search("q", "r") == ""

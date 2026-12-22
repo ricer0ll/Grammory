@@ -65,5 +65,7 @@ def test_knowledge_prompt_lists_whose_word_counts():
         "Conversation:\n"
         "Miko (bot): hi\n"
         "alice: base is at 5, 5\n"
-        "Speakers: alice, bob"
+        "Speakers: alice, bob\n"
+        "People: alice, bob"
     )
+    assert build_knowledge_prompt(messages, ["alice"], date(2026, 12, 20), ["sam"]).endswith("Speakers: alice\nPeople: alice, sam")
