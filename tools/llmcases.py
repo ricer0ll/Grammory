@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from grammory import Decision, KoboldClient, Message, Statement
+from grammory import Decision, Fact, KoboldClient, Message, Statement
 
 RECORDINGS_PATH = Path(__file__).resolve().parent.parent / "tests" / "testdata" / "recordings.json"
 
@@ -95,10 +95,17 @@ class Case:
     run: Callable[[KoboldClient], tuple[object, str]]
 
 
-def extract(name: str, messages: list[Message], user_id: str, check: Callable[[list[str]], str]) -> Case:
+def extract(
+    name: str,
+    messages: list[Message],
+    user_id: str,
+    check: Callable[[list[str]], str],
+    rated: Callable[[list[Fact]], str] = lambda facts: "",
+) -> Case:
     def run(kobold: KoboldClient) -> tuple[object, str]:
-        facts = kobold.extract_facts(messages, user_id)
-        return facts, check(facts) or _leaks_ids(facts, messages)
+        found = kobold.extract_facts(messages, user_id)
+        facts = [fact.text for fact in found]
+        return found, check(facts) or _leaks_ids(facts, messages) or rated(found)
 
     return Case(name, run)
 
@@ -182,6 +189,16 @@ def _mentions(*all_of: str, none_of: tuple[str, ...] = ()) -> Callable[[list[str
     return check
 
 
+def _rates(word: str, *importances: int) -> Callable[[list[Fact]], str]:
+    def check(facts: list[Fact]) -> str:
+        for fact in facts:
+            if word.lower() in fact.text.lower() and fact.importance not in importances:
+                return f"{fact.text!r} is rated {fact.importance}, expected {importances}"
+        return ""
+
+    return check
+
+
 def _mentions_any(*any_of: str) -> Callable[[list[str]], str]:
     def check(facts: list[str]) -> str:
         text = " ".join(facts).lower()
@@ -225,6 +242,26 @@ CASES = [
         ],
         B,
         _mentions("texas"),
+    ),
+    extract(
+        "importance/matters-a-lot",
+        [
+            _msg(B, "bob", "my mom passed away last week, been rough"),
+            _msg(A, "alice", "oh no, I'm so sorry bob"),
+        ],
+        B,
+        _mentions_any("mom", "mother"),
+        _rates("mo", 3),
+    ),
+    extract(
+        "importance/ordinary-at-most",
+        [
+            _msg(B, "bob", "I like pineapple on pizza, fight me"),
+            _msg(A, "alice", "gross"),
+        ],
+        B,
+        _mentions("pineapple"),
+        _rates("pineapple", 1, 2),
     ),
     extract(
         "nothing/small-talk",

@@ -8,7 +8,7 @@ import chromadb
 from .client import DEFAULT_RECONCILE_CANDIDATES
 from .dataclasses import Decision, KnowledgeChange, KnowledgeFact, Message, Statement
 from .kobold import KoboldInterface
-from .store import FactStore, as_int, find_exact, new_times
+from .store import FactStore, as_int, find_exact, importance_of, new_times
 from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
@@ -86,18 +86,23 @@ class KnowledgeBase(FactStore):
                 ids=[change.knowledge_id],
                 documents=[statement.fact],
                 metadatas=[{
-                    "source": source, "stated_by": _join([statement.stated_by]), **new_times(self.now()),
+                    "source": source, "stated_by": _join([statement.stated_by]),
+                    "importance": statement.importance, **new_times(self.now()),
                 }],
             )
             return change
 
         target = similar[decision.index]
         change.knowledge_id = target.id
+        importance = max(target.importance, statement.importance)
         if decision.action == "UPDATE":
             change.old, change.new = target.fact, decision.text
             # it now reads the way this person put it, so it's theirs alone
             now = int(self.now())
-            metadata = {"updated_at": now, "last_recalled_at": now, "stated_by": _join([statement.stated_by])}
+            metadata = {
+                "updated_at": now, "last_recalled_at": now, "importance": importance,
+                "stated_by": _join([statement.stated_by]),
+            }
             if source:
                 metadata["source"] = source
             self.collection.update(ids=[target.id], documents=[decision.text], metadatas=[metadata])
@@ -107,6 +112,8 @@ class KnowledgeBase(FactStore):
         else:
             # hearing it again keeps it in mind, as recalling it does
             self.mark_recalled([target.id])
+            if importance != target.importance:
+                self.collection.update(ids=[target.id], metadatas=[{"importance": importance}])
             if statement.stated_by not in target.stated_by:
                 self._set_stated_by(target.id, [*target.stated_by, statement.stated_by])
         return change
@@ -144,8 +151,8 @@ class KnowledgeBase(FactStore):
         return len(only_theirs)
 
     def prune(self, max_facts: int) -> int:
-        """Keep at most max_facts facts, dropping the least recently recalled first (the oldest
-        first among equals). Returns how many were deleted."""
+        """Keep at most max_facts facts, dropping the least recently recalled first (trivia sooner,
+        what matters a lot later, the oldest first among equals). Returns how many were deleted."""
         return self._drop_least_recalled(self.get_all(), max_facts)
 
     def _set_stated_by(self, fact_id: str, user_ids: list[str]) -> None:
@@ -165,6 +172,7 @@ def _knowledge(id: str, document: str, metadata: dict, distance: float | None = 
         updated_at=as_int(metadata.get("updated_at")),
         last_recalled_at=as_int(metadata.get("last_recalled_at")),
         source=metadata.get("source", ""),
+        importance=importance_of(metadata),
         stated_by=[user_id for user_id in metadata.get("stated_by", "").split("\n") if user_id],
         distance=distance,
     )

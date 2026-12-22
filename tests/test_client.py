@@ -3,7 +3,7 @@ import uuid
 import chromadb
 import pytest
 
-from grammory import Decision, Grammory, KoboldError, MemoryChange, Message
+from grammory import Decision, Fact, Grammory, KoboldError, MemoryChange, Message
 from fakekobold import FakeKobold
 
 ALICE, BOB, MIKO = "1", "2", "9"
@@ -338,6 +338,51 @@ def test_prune_drops_the_least_recently_recalled():
     assert len(grammory.get_all(ALICE)) == 1
     with pytest.raises(ValueError):
         grammory.prune(BOB, -1)
+
+
+def test_importance_is_kept_and_only_goes_up():
+    kobold = FakeKobold({BOB: [Fact("bob is a nurse", 1)]})
+    grammory, collection = new_grammory(kobold)
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+    assert [m.importance for m in grammory.get_all(BOB)] == [1]
+
+    kobold.facts = {BOB: [Fact("bob is a nurse", 3)]}  # known already, but it matters more than it seemed
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+    assert [m.importance for m in grammory.get_all(BOB)] == [3]
+
+    kobold.facts = {BOB: [Fact("bob is a head nurse", 2)]}
+    kobold.decisions = [Decision("UPDATE", 0, "bob is a head nurse")]
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+    assert [(m.memory, m.importance) for m in grammory.get_all(BOB)] == [("bob is a head nurse", 3)]
+
+    collection.add(ids=["old"], documents=["stored before ratings"], metadatas=[{"user_id": ALICE}])
+    assert [m.importance for m in grammory.get_all(ALICE)] == [2]
+
+
+def test_what_matters_outlasts_trivia():
+    clock = Clock(0)
+    grammory, _ = new_grammory(FakeKobold(), clock=clock)
+    for text, importance in (("trivia", 1), ("ordinary", 2), ("matters", 3)):
+        grammory._insert(BOB, text, "", importance)
+    left = lambda: sorted(m.memory for m in grammory.get_all(BOB))
+
+    # with ordinary facts lasting 100, trivia lasts 50 and what matters 200
+    clock.t = 60
+    assert grammory.delete_idle(before=60 - 100) == 1
+    assert left() == ["matters", "ordinary"]
+    clock.t = 150
+    assert grammory.delete_idle(before=150 - 100) == 1
+    assert left() == ["matters"]
+    clock.t = 201
+    assert grammory.delete_idle(before=201 - 100) == 1
+
+    clock.t = 1000
+    grammory._insert(BOB, "matters", "", 3)
+    clock.t = 1060
+    grammory._insert(BOB, "trivia", "", 1)
+    clock.t = 1100
+    assert grammory.prune(BOB, 1) == 1
+    assert left() == ["matters"]  # recalled 100 ago but counted as 50, against trivia's 40 as 80
 
 
 def test_delete_idle():

@@ -1,15 +1,20 @@
 import json
 
-# GBNF for {"facts": [string, ...]}. Generated once by koboldcpp's /api/extra/json_to_grammar from
-# this JSON schema and kept as a constant, so extraction doesn't have to ask kobold for it every run:
-#   {"type": "object", "properties": {"facts": {"type": "array", "items": {"type": "string"}}},
-#    "required": ["facts"]}
-FACTS_GRAMMAR = r'''char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
-facts ::= "[" space (string ("," space string)*)? space "]"
-facts-kv ::= "\"facts\"" space ":" space facts
-root ::= "{" space facts-kv space "}"
-space ::= | " " | "\n"{1,2} [ \t]{0,20}
-string ::= "\"" char* "\""'''
+_CHAR = r"""char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})"""
+_IMPORTANCE = r"""importance ::= "\"importance\"" space ":" space ("1" | "2" | "3") space"""
+_ROOT = r'''root ::= "{" space "\"facts\"" space ":" space "[" space (fact ("," space fact)*)? "]" space "}"'''
+_SPACE = r"""space ::= | " " | "\n"{1,2} [ \t]{0,20}"""
+_STRING = r"""string ::= "\"" char* "\"" space"""
+
+# GBNF for {"facts": [{"fact": string, "importance": 1-3}, ...]}
+FACTS_GRAMMAR = "\n".join([
+    _CHAR,
+    r"""fact ::= "{" space "\"fact\"" space ":" space string "," space importance "}" space""",
+    _IMPORTANCE,
+    _ROOT,
+    _SPACE,
+    _STRING,
+])
 
 
 def reconcile_grammar(existing_count: int) -> str:
@@ -26,17 +31,19 @@ def reconcile_grammar(existing_count: int) -> str:
 
 
 def knowledge_grammar(speakers: list[str]) -> str:
-    """GBNF for {"facts": [{"fact": string, "said_by": speaker}, ...]}. Only the given speakers can
+    """GBNF for {"facts": [{"fact": string, "said_by": speaker, "importance": 1-3}, ...]}. Only the given speakers can
     be named, so nothing the assistant said can be passed off as someone's statement."""
     # each speaker as a JSON string, escaped again for a GBNF literal
     names = " | ".join(
         '"' + json.dumps(name, ensure_ascii=False).replace("\\", "\\\\").replace('"', '\\"') + '"' for name in speakers
     )
     return "\n".join([
-        r'''char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})''',
-        r'''fact ::= "{" space "\"fact\"" space ":" space string "," space "\"said_by\"" space ":" space speaker space "}" space''',
-        r'''root ::= "{" space "\"facts\"" space ":" space "[" space (fact ("," space fact)*)? "]" space "}"''',
-        r'''space ::= | " " | "\n"{1,2} [ \t]{0,20}''',
+        _CHAR,
+        r"""fact ::= "{" space "\"fact\"" space ":" space string "," space said-by "," space importance "}" space""",
+        _IMPORTANCE,
+        _ROOT,
+        r"""said-by ::= "\"said_by\"" space ":" space speaker space""",
+        _SPACE,
         f"speaker ::= {names}",
-        r'''string ::= "\"" char* "\"" space''',
+        _STRING,
     ])

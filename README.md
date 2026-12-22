@@ -52,6 +52,7 @@ print(search_result.results)
 
 - `sent_at` is optional. The date of the last message that has one resolves relative times like "yesterday", so a batch that runs after midnight still dates things correctly. Without it, today's date is used.
 - Long conversations are read in windows of `window_size` messages (default 40), with one LLM call per person who says something new in each window. Windows overlap by a few messages, and one that goes over several days shows the date of each.
+- Each fact is rated by how much it matters, from 1 (trivia) to 3 (matters a lot), in the same LLM call. `prune` and `delete_idle` drop trivia sooner and what matters later. Repeating a fact can raise its rating, never lower it, and counts as recalling it.
 - Output that was cut short or isn't valid is logged and gives no facts for that person, since a retry wouldn't fix it.
 - Each new fact is reconciled against the person's `reconcile_candidates` (default 5) most similar facts. A fact stored word for word already, or a person's first fact, skips the LLM call. Decisions are logged at INFO.
 
@@ -64,10 +65,10 @@ grammory.delete(memories[0].id)                   # KeyError if it doesn't exist
 grammory.delete_all("8f3a01")                     # forget a user; returns how many facts
 grammory.mark_recalled([m.id for m in search_result.results])  # facts you put in a prompt
 grammory.prune("8f3a01", 100)                     # keep the 100 most recently recalled facts
-grammory.delete_idle(before=int(time.time()) - 180 * 86400)  # forget facts unused for 180 days
+grammory.delete_idle(before=int(time.time()) - 180 * 86400)  # forget facts unused for 180 days (trivia 90, what matters 360)
 ```
 
-Each `Memory` carries `created_at`, `updated_at` and `last_recalled_at` as epoch seconds, plus the `source` it came from, so they can be filtered on with Chroma `where` clauses (e.g. to prune facts that haven't been recalled in months).
+Each `Memory` carries `created_at`, `updated_at` and `last_recalled_at` as epoch seconds, plus its `importance` and the `source` it came from, so they can be filtered on with Chroma `where` clauses (e.g. to prune facts that haven't been recalled in months).
 
 ## Knowledge base
 

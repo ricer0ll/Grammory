@@ -16,6 +16,10 @@ Rules:
 - Only keep what the target sincerely says about themselves. Skip jokes, role-play, hypotheticals ("if I won the lottery..."), sarcasm, insults, and obvious exaggeration.
 - Refer to the target by the name shown in the conversation, and write each fact as a short, standalone sentence.
 - Resolve relative times ("yesterday", "next week", "on monday") to dates, counting from the day the message was sent: the date in the closest --- line above it, or the date given with the conversation if there are no such lines.
+- Rate how much each fact matters to someone who knows the target:
+  1 - trivia: small or passing things ("bob had pizza for lunch", "bob likes the new trailer").
+  2 - ordinary: likes, hobbies, games, projects, plans.
+  3 - matters a lot: who they are (real name, home, job, family, partner, pets), health, birthdays, big life events, losses.
 - If there is nothing worth keeping, return an empty list.
 
 Examples:
@@ -35,7 +39,7 @@ bob: oh nice, me too
 alice: what are you working on?
 bob: just scales for now, my teacher is strict lol
 Target: bob
-Output: {"facts": ["bob is learning piano", "bob has a piano teacher"]}
+Output: {"facts": [{"fact": "bob is learning piano", "importance": 2}, {"fact": "bob has a piano teacher", "importance": 1}]}
 
 Today is Friday, March 14, 2025.
 Conversation:
@@ -43,7 +47,7 @@ carl: where are you from dana?
 dana: ohio, born and raised
 carl: no way, I moved there last year
 Target: dana
-Output: {"facts": ["dana is from Ohio"]}
+Output: {"facts": [{"fact": "dana is from Ohio", "importance": 3}]}
 
 Today is Friday, March 14, 2025.
 Conversation:
@@ -52,7 +56,7 @@ eve: I'm literally a dragon btw
 eve: oh yeah I LOVE waking up at 5am
 eve: anyway I start my new job at the bakery on monday
 Target: eve
-Output: {"facts": ["eve starts a new job at a bakery on Monday, March 17, 2025"]}
+Output: {"facts": [{"fact": "eve starts a new job at a bakery on Monday, March 17, 2025", "importance": 3}]}
 
 Today is Friday, March 14, 2025.
 Conversation:
@@ -60,7 +64,7 @@ Miko: I like cats way more than dogs
 frank: same honestly, I have two cats
 gina: I'm a dog person, I have a golden retriever
 Target: frank
-Output: {"facts": ["frank likes cats more than dogs", "frank has two cats"]}
+Output: {"facts": [{"fact": "frank likes cats more than dogs", "importance": 2}, {"fact": "frank has two cats", "importance": 3}]}
 
 Extract the facts about the target from the conversation you are given, and return them in the JSON format shown above."""
 
@@ -177,6 +181,7 @@ Rules:
 - Write each fact as a short, standalone sentence that makes sense without the conversation: name the thing instead of saying "it" or "there". Don't put quotation marks in it.
 - Resolve relative times ("tomorrow", "next week") to dates, counting from the day the message was sent: the date in the closest --- line above it, or the date given with the conversation if there are no such lines. Something that repeats stays as it is ("every Friday").
 - For each fact, give the speaker who stated it.
+- Rate how much each fact matters to the group: 1 for trivia, 2 for ordinary facts, 3 for what everyone should know (the main base, server rules, big events).
 - Most conversations have nothing worth keeping. Then return an empty list.
 
 Examples:
@@ -187,7 +192,7 @@ alice: where's the main base again
 bob: 300, -1200, by the big lake
 alice: ty
 Speakers: alice, bob
-Output: {"facts": [{"fact": "The main base is at 300, -1200, by the big lake", "said_by": "bob"}]}
+Output: {"facts": [{"fact": "The main base is at 300, -1200, by the big lake", "said_by": "bob", "importance": 3}]}
 
 Today is Friday, March 14, 2025.
 Conversation:
@@ -205,7 +210,7 @@ frank: sounds good. and the nether hub is called the subway now lol
 eve: hahaha yes the subway
 frank: also the server's moving to a new host tomorrow
 Speakers: eve, frank
-Output: {"facts": [{"fact": "Movie night is every Friday", "said_by": "eve"}, {"fact": "The group calls the nether hub \"the subway\"", "said_by": "frank"}, {"fact": "The Minecraft server moves to a new host on Saturday, March 15, 2025", "said_by": "frank"}]}
+Output: {"facts": [{"fact": "Movie night is every Friday", "said_by": "eve", "importance": 3}, {"fact": "The group calls the nether hub the subway", "said_by": "frank", "importance": 2}, {"fact": "The Minecraft server moves to a new host on Saturday, March 15, 2025", "said_by": "frank", "importance": 3}]}
 
 Today is Friday, March 14, 2025.
 Conversation:
@@ -214,7 +219,7 @@ gina: lmao sure. if I was admin I'd ban creepers
 hank: creepers should be illegal
 gina: no griefing at spawn though, that's an actual rule
 Speakers: gina, hank
-Output: {"facts": [{"fact": "Griefing at spawn is against the server rules", "said_by": "gina"}]}
+Output: {"facts": [{"fact": "Griefing at spawn is against the server rules", "said_by": "gina", "importance": 3}]}
 
 Write down the facts from the conversation you are given, and return them in the JSON format shown above."""
 

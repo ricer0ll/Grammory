@@ -5,9 +5,9 @@ from collections.abc import Callable
 
 import chromadb
 
-from .dataclasses import Decision, Memory, MemoryChange, Message, SearchResults
+from .dataclasses import DEFAULT_IMPORTANCE, Decision, Fact, Memory, MemoryChange, Message, SearchResults
 from .kobold import KoboldInterface
-from .store import FactStore, as_int, find_exact, new_times
+from .store import FactStore, as_int, find_exact, importance_of, new_times
 from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
@@ -58,7 +58,7 @@ class Grammory(FactStore):
             user_ids = [message.user_id for message in messages]
         targets = list(dict.fromkeys(user_ids))
 
-        extracted: list[tuple[str, str]] = []
+        extracted: list[tuple[str, Fact]] = []
         for window, speakers in windows(messages, self.window_size):
             for user_id in targets:
                 if user_id in speakers:
@@ -67,7 +67,8 @@ class Grammory(FactStore):
 
         return [self._reconcile(user_id, fact, source) for user_id, fact in extracted]
 
-    def _reconcile(self, user_id: str, fact: str, source: str) -> MemoryChange:
+    def _reconcile(self, user_id: str, learned: Fact, source: str) -> MemoryChange:
+        fact = learned.text
         similar = self._similar(user_id, fact)
         decision = _exact_duplicate(fact, similar)
         if decision is None:
@@ -76,7 +77,7 @@ class Grammory(FactStore):
             else:
                 decision = Decision("ADD")
 
-        change = self._apply(user_id, fact, source, decision, similar)
+        change = self._apply(user_id, learned, source, decision, similar)
         log.info(
             "reconcile user=%s fact=%r -> %s memory=%s old=%r new=%r",
             user_id, fact, change.action, change.memory_id, change.old, change.new,
@@ -95,15 +96,17 @@ class Grammory(FactStore):
         ]
 
     def _apply(
-        self, user_id: str, fact: str, source: str, decision: Decision, similar: list[Memory]
+        self, user_id: str, learned: Fact, source: str, decision: Decision, similar: list[Memory]
     ) -> MemoryChange:
+        fact = learned.text
         if decision.action == "ADD":
-            memory_id = self._insert(user_id, fact, source)
+            memory_id = self._insert(user_id, fact, source, learned.importance)
             return MemoryChange(user_id, "ADD", fact, memory_id=memory_id, new=fact)
 
         target = similar[decision.index]
+        importance = max(target.importance, learned.importance)
         if decision.action == "UPDATE":
-            self._rewrite(target.id, decision.text, source)
+            self._rewrite(target.id, decision.text, source, importance)
             return MemoryChange(
                 user_id, "UPDATE", fact, memory_id=target.id, old=target.memory, new=decision.text
             )
@@ -112,22 +115,26 @@ class Grammory(FactStore):
             return MemoryChange(user_id, "DELETE", fact, memory_id=target.id, old=target.memory)
         # hearing it again keeps it in mind, as recalling it does
         self.mark_recalled([target.id])
+        if importance != target.importance:
+            self.collection.update(ids=[target.id], metadatas=[{"importance": importance}])
         return MemoryChange(user_id, "NOOP", fact, memory_id=target.id)
 
-    def _insert(self, user_id: str, text: str, source: str) -> str:
+    def _insert(self, user_id: str, text: str, source: str, importance: int = DEFAULT_IMPORTANCE) -> str:
         memory_id = str(uuid.uuid7())
         self.collection.add(
             ids=[memory_id],
             documents=[text],
-            metadatas=[{"user_id": user_id, "source": source, **new_times(self.now())}],
+            metadatas=[{"user_id": user_id, "source": source, "importance": importance, **new_times(self.now())}],
         )
         return memory_id
 
-    def _rewrite(self, memory_id: str, text: str, source: str | None) -> None:
+    def _rewrite(self, memory_id: str, text: str, source: str | None, importance: int | None = None) -> None:
         now = int(self.now())
         metadata: dict = {"updated_at": now, "last_recalled_at": now}
         if source:
             metadata["source"] = source
+        if importance:
+            metadata["importance"] = importance
         self.collection.update(ids=[memory_id], documents=[text], metadatas=[metadata])
 
     def search(self, query: str, filters: dict | None = None, n_results: int = 3) -> SearchResults:
@@ -162,7 +169,7 @@ class Grammory(FactStore):
 
     def prune(self, user_id: str, max_facts: int) -> int:
         """Keep at most max_facts facts about a user, dropping the least recently recalled first
-        (the oldest first among equals). Returns how many were deleted."""
+        (trivia sooner, what matters a lot later, the oldest first among equals). Returns how many were deleted."""
         return self._drop_least_recalled(self.get_all(user_id), max_facts)
 
 
@@ -181,5 +188,6 @@ def _memory(id: str, document: str, metadata: dict, distance: float | None = Non
         updated_at=as_int(metadata.get("updated_at")),
         last_recalled_at=as_int(metadata.get("last_recalled_at")),
         source=metadata.get("source", ""),
+        importance=importance_of(metadata),
         distance=distance,
     )

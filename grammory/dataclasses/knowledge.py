@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 
 from .decision import Action
+from .fact import DEFAULT_IMPORTANCE
 
 
 @dataclass
@@ -9,6 +10,7 @@ class Statement:
 
     fact: str
     stated_by: str
+    importance: int = DEFAULT_IMPORTANCE
 
 
 @dataclass
@@ -23,6 +25,7 @@ class KnowledgeFact:
     source: str = ""
     # user_ids of everyone who stated the fact as it now reads
     stated_by: list[str] = field(default_factory=list)
+    importance: int = DEFAULT_IMPORTANCE
     distance: float | None = None  # only set on search results
 
 

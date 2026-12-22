@@ -4,7 +4,7 @@ from datetime import date, datetime
 import pytest
 import requests
 
-from grammory import KoboldClient, KoboldError, Message
+from grammory import Fact, KoboldClient, KoboldError, Message
 from grammory.grammar import FACTS_GRAMMAR
 from grammory.kobold import BOS_TOKEN, EOS_TOKEN, SYSTEM_BOS_TOKEN, parse_facts
 from grammory.prompts import EXTRACT_FACTS_SYSTEM_PROMPT
@@ -48,11 +48,11 @@ def client(session, today=date(2026, 12, 20)) -> KoboldClient:
 
 
 def test_extract_facts_sends_one_constrained_request():
-    session = FakeSession(generation('{"facts": ["bob is from Texas"]}'))
+    session = FakeSession(generation('{"facts": [{"fact": "bob is from Texas", "importance": 3}]}'))
 
     facts = client(session).extract_facts(CHAT, "222")
 
-    assert facts == ["bob is from Texas"]
+    assert facts == [Fact("bob is from Texas", 3)]
     assert len(session.requests) == 1
     req = session.requests[0]
     assert req["url"] == "http://kobold:5001/api/v1/generate"
@@ -102,15 +102,15 @@ def test_kobold_failures_raise_kobold_error(session):
 @pytest.mark.parametrize(
     "text, want",
     [
-        ('{"facts": ["a", "b"]}', ["a", "b"]),
+        ('{"facts": [{"fact": "a", "importance": 1}, {"fact": "b", "importance": 3}]}', [Fact("a", 1), Fact("b", 3)]),
         ('{"facts": []}', []),
-        ('{"facts": [" a ", "", "  "]}', ["a"]),
-        ('{"facts": ["a", 3, null]}', ["a"]),
-        ('{"facts": ["cut off', []),
+        ('{"facts": [{"fact": " a ", "importance": 2}, {"fact": "  ", "importance": 2}]}', [Fact("a")]),
+        ('{"facts": [{"fact": "a"}, {"fact": "b", "importance": 9}, {"fact": 3}, "c", null]}', [Fact("a"), Fact("b")]),
+        ('{"facts": [{"fact": "cut off', []),
         ('{"other": []}', []),
         ('["a"]', []),
     ],
-    ids=["facts", "empty", "blank", "non-strings", "truncated", "no-facts-key", "not-an-object"],
+    ids=["facts", "empty", "blank", "malformed", "truncated", "no-facts-key", "not-an-object"],
 )
 def test_parse_facts(text, want):
     assert parse_facts(text) == want
@@ -192,12 +192,12 @@ from grammory.prompts import EXTRACT_KNOWLEDGE_SYSTEM_PROMPT, RECONCILE_KNOWLEDG
 
 
 def test_extract_knowledge_maps_names_back_to_user_ids():
-    session = FakeSession(generation('{"facts": [{"fact": "The base is at 5, 5", "said_by": "sam (2)"}]}'))
+    session = FakeSession(generation('{"facts": [{"fact": "The base is at 5, 5", "said_by": "sam (2)", "importance": 3}]}'))
     messages = [Message("1", "sam", "where's the base"), Message("2", "sam", "5, 5"), Message("9", "Miko", "ok")]
 
     found = client(session).extract_knowledge(messages, ["1", "2", "absent"])
 
-    assert found == [Statement("The base is at 5, 5", "2")]
+    assert found == [Statement("The base is at 5, 5", "2", 3)]
     [req] = session.requests
     assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + EXTRACT_KNOWLEDGE_SYSTEM_PROMPT
     assert req["json"]["grammar"] == knowledge_grammar(["sam", "sam (2)"])  # Miko can't be named

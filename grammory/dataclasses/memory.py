@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+from .fact import DEFAULT_IMPORTANCE
+
 
 @dataclass
 class Memory:
@@ -12,4 +14,5 @@ class Memory:
     updated_at: int
     last_recalled_at: int
     source: str = ""
+    importance: int = DEFAULT_IMPORTANCE
     distance: float | None = None  # only set on search results

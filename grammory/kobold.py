@@ -8,7 +8,7 @@ from datetime import date
 import requests
 from pydantic import ValidationError
 
-from .dataclasses import Decision, Message, Statement
+from .dataclasses import DEFAULT_IMPORTANCE, MAX_IMPORTANCE, MIN_IMPORTANCE, Decision, Fact, Message, Statement
 from .grammar import FACTS_GRAMMAR, knowledge_grammar, reconcile_grammar
 from .models import TextCompletionRequest, TextCompletionResponse
 from .prompts import (
@@ -40,7 +40,7 @@ class KoboldError(Exception):
 
 class KoboldInterface(ABC):
     @abstractmethod
-    def extract_facts(self, messages: list[Message], user_id: str) -> list[str]:
+    def extract_facts(self, messages: list[Message], user_id: str) -> list[Fact]:
         """Extract facts about the user with user_id from a conversation. The other messages are
         context only. Returns [] when there's nothing to learn."""
 
@@ -73,7 +73,7 @@ class KoboldClient(KoboldInterface):
         self.session = session or requests.Session()
         self.today = today
 
-    def extract_facts(self, messages: list[Message], user_id: str) -> list[str]:
+    def extract_facts(self, messages: list[Message], user_id: str) -> list[Fact]:
         if not any(message.user_id == user_id for message in messages):
             raise ValueError(f"user {user_id!r} has no messages in the conversation")
 
@@ -140,13 +140,25 @@ class KoboldClient(KoboldInterface):
         return self.today()
 
 
-def parse_facts(text: str) -> list[str]:
-    """Read {"facts": [...]} from the model."""
-    return [fact.strip() for fact in _facts_list(text) if isinstance(fact, str) and fact.strip()]
+def parse_facts(text: str) -> list[Fact]:
+    """Read {"facts": [{"fact": ..., "importance": ...}, ...]} from the model."""
+    facts = []
+    for item in _facts_list(text):
+        fact = item.get("fact") if isinstance(item, dict) else None
+        if not isinstance(fact, str):
+            log.warning("kobold gave a malformed fact: %r", item)
+        elif fact.strip():
+            facts.append(Fact(fact.strip(), _importance(item)))
+    return facts
+
+
+def _importance(item: dict) -> int:
+    value = item.get("importance")
+    return value if value in range(MIN_IMPORTANCE, MAX_IMPORTANCE + 1) else DEFAULT_IMPORTANCE
 
 
 def parse_statements(text: str, speakers: dict[str, str]) -> list[Statement]:
-    """Read {"facts": [{"fact": ..., "said_by": ...}, ...]} from the model. speakers maps the names
+    """Read {"facts": [{"fact": ..., "said_by": ..., "importance": ...}, ...]} from the model. speakers maps the names
     it can use to user_ids."""
     statements = []
     for item in _facts_list(text):
@@ -155,7 +167,7 @@ def parse_statements(text: str, speakers: dict[str, str]) -> list[Statement]:
         if not isinstance(fact, str) or speaker is None:
             log.warning("kobold gave a malformed statement: %r", item)
         elif fact.strip():
-            statements.append(Statement(fact.strip(), speaker))
+            statements.append(Statement(fact.strip(), speaker, _importance(item)))
     return statements
 
 
