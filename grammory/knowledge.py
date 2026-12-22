@@ -5,10 +5,11 @@ from collections.abc import Callable
 
 import chromadb
 
-from .client import DEFAULT_RECONCILE_CANDIDATES, DEFAULT_WINDOW_SIZE
+from .client import DEFAULT_RECONCILE_CANDIDATES
 from .dataclasses import Decision, KnowledgeChange, KnowledgeFact, Message, Statement
 from .kobold import KoboldInterface
 from .store import FactStore, as_int, find_exact, new_times
+from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ class KnowledgeBase(FactStore):
         """Learn general facts from a conversation and fold them into what's stored.
 
         messages is the conversation in order, with every speaker in it. It's read in windows of
-        window_size messages, with one kobold call per window. user_ids are the people whose word
+        window_size messages, which overlap a little, with one kobold call per window. user_ids are the people whose word
         counts: leave out an assistant or bot, whose messages are then only context.
 
         Each fact is reconciled, in order, against the most similar stored facts, whoever stated
@@ -49,9 +50,7 @@ class KnowledgeBase(FactStore):
         can then be retried, as with add_user_fact.
         """
         statements: list[Statement] = []
-        for start in range(0, len(messages), self.window_size):
-            window = messages[start : start + self.window_size]
-            speakers = {message.user_id for message in window}
+        for window, speakers in windows(messages, self.window_size):
             targets = [user_id for user_id in dict.fromkeys(user_ids) if user_id in speakers]
             if targets:
                 statements.extend(self.kobold_client.extract_knowledge(window, targets))
@@ -97,15 +96,19 @@ class KnowledgeBase(FactStore):
         if decision.action == "UPDATE":
             change.old, change.new = target.fact, decision.text
             # it now reads the way this person put it, so it's theirs alone
-            metadata = {"updated_at": int(self.now()), "stated_by": _join([statement.stated_by])}
+            now = int(self.now())
+            metadata = {"updated_at": now, "last_recalled_at": now, "stated_by": _join([statement.stated_by])}
             if source:
                 metadata["source"] = source
             self.collection.update(ids=[target.id], documents=[decision.text], metadatas=[metadata])
         elif decision.action == "DELETE":
             change.old = target.fact
             self.collection.delete(ids=[target.id])
-        elif statement.stated_by not in target.stated_by:
-            self._set_stated_by(target.id, [*target.stated_by, statement.stated_by])
+        else:
+            # hearing it again keeps it in mind, as recalling it does
+            self.mark_recalled([target.id])
+            if statement.stated_by not in target.stated_by:
+                self._set_stated_by(target.id, [*target.stated_by, statement.stated_by])
         return change
 
     def search(self, query: str, n_results: int = 3) -> list[KnowledgeFact]:

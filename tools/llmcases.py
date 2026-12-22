@@ -258,6 +258,17 @@ CASES = [
         _mentions_any("december 19", "dec 19", "12-19", "12/19", "19 december"),
     ),
     extract(
+        "dates/days-apart",
+        [
+            Message(B, "bob", "my birthday was yesterday!", datetime(2026, 12, 17, 12, 0)),
+            Message(A, "alice", "happy late birthday!!", datetime(2026, 12, 17, 12, 5)),
+            Message(A, "alice", "anyone on today?", FIXED_NOW),
+            Message(B, "bob", "nah not today", FIXED_NOW),
+        ],
+        B,
+        _mentions_any("december 16", "dec 16", "12-16", "12/16", "16 december"),
+    ),
+    extract(
         "attribution/not-the-bot",
         [
             _msg(MIKO, "Miko", "cats are better than dogs, fight me"),

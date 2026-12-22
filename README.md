@@ -51,7 +51,7 @@ print(search_result.results)
 ```
 
 - `sent_at` is optional. The date of the last message that has one resolves relative times like "yesterday", so a batch that runs after midnight still dates things correctly. Without it, today's date is used.
-- Long conversations are read in windows of `window_size` messages (default 40), with one LLM call per person who speaks in each window.
+- Long conversations are read in windows of `window_size` messages (default 40), with one LLM call per person who says something new in each window. Windows overlap by a few messages, and one that goes over several days shows the date of each.
 - Output that was cut short or isn't valid is logged and gives no facts for that person, since a retry wouldn't fix it.
 - Each new fact is reconciled against the person's `reconcile_candidates` (default 5) most similar facts. A fact stored word for word already, or a person's first fact, skips the LLM call. Decisions are logged at INFO.
 

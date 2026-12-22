@@ -8,10 +8,10 @@ import chromadb
 from .dataclasses import Decision, Memory, MemoryChange, Message, SearchResults
 from .kobold import KoboldInterface
 from .store import FactStore, as_int, find_exact, new_times
+from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
 
-DEFAULT_WINDOW_SIZE = 40
 # How many of a user's most similar stored facts a new fact is reconciled against
 DEFAULT_RECONCILE_CANDIDATES = 5
 
@@ -40,8 +40,8 @@ class Grammory(FactStore):
         """Learn facts about the people in a conversation and fold them into what's stored.
 
         messages is the conversation in order, with every speaker in it: the other messages give
-        each person's words their meaning. It's read in windows of window_size messages, with one
-        kobold call per target user who speaks in a window.
+        each person's words their meaning. It's read in windows of window_size messages, which
+        overlap a little, with one kobold call per target user who says something new in a window.
 
         user_ids are the people to learn about, by default everyone who speaks. Pass only the
         people to skip an assistant or bot that takes part in the conversation.
@@ -59,9 +59,7 @@ class Grammory(FactStore):
         targets = list(dict.fromkeys(user_ids))
 
         extracted: list[tuple[str, str]] = []
-        for start in range(0, len(messages), self.window_size):
-            window = messages[start : start + self.window_size]
-            speakers = {message.user_id for message in window}
+        for window, speakers in windows(messages, self.window_size):
             for user_id in targets:
                 if user_id in speakers:
                     facts = self.kobold_client.extract_facts(window, user_id)
@@ -112,6 +110,8 @@ class Grammory(FactStore):
         if decision.action == "DELETE":
             self.collection.delete(ids=[target.id])
             return MemoryChange(user_id, "DELETE", fact, memory_id=target.id, old=target.memory)
+        # hearing it again keeps it in mind, as recalling it does
+        self.mark_recalled([target.id])
         return MemoryChange(user_id, "NOOP", fact, memory_id=target.id)
 
     def _insert(self, user_id: str, text: str, source: str) -> str:
@@ -124,7 +124,8 @@ class Grammory(FactStore):
         return memory_id
 
     def _rewrite(self, memory_id: str, text: str, source: str | None) -> None:
-        metadata: dict = {"updated_at": int(self.now())}
+        now = int(self.now())
+        metadata: dict = {"updated_at": now, "last_recalled_at": now}
         if source:
             metadata["source"] = source
         self.collection.update(ids=[memory_id], documents=[text], metadatas=[metadata])

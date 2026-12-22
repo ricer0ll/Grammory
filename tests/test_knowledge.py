@@ -77,8 +77,10 @@ def test_update_replaces_the_wording_and_who_stated_it():
 
 def test_repeating_a_fact_adds_the_speaker():
     kobold = FakeKobold()
-    base = new_base(kobold)
+    clock = Clock()
+    base = new_base(kobold, clock=clock)
     learn(base, "The base is in the plains")
+    clock.t = 2000
 
     assert learn(base, "the base is in the plains.", ALICE).action == "NOOP"
     assert learn(base, "the base is in the plains", ALICE).action == "NOOP"
@@ -87,6 +89,7 @@ def test_repeating_a_fact_adds_the_speaker():
 
     [fact] = base.get_all()
     assert fact.stated_by == [BOB, ALICE, "3"]
+    assert (fact.updated_at, fact.last_recalled_at) == (1000, 2000)
     assert fact.source == "discord"
 
 

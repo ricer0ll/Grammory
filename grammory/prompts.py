@@ -15,7 +15,7 @@ Rules:
 - Only extract facts about the target. Other people's messages are there for context: use them to understand what the target means ("me too", "yeah", answers to questions), but never record facts about anyone else, including the assistant or bot in the chat.
 - Only keep what the target sincerely says about themselves. Skip jokes, role-play, hypotheticals ("if I won the lottery..."), sarcasm, insults, and obvious exaggeration.
 - Refer to the target by the name shown in the conversation, and write each fact as a short, standalone sentence.
-- Resolve relative times ("yesterday", "next week", "on monday") to dates, using the date given with the conversation.
+- Resolve relative times ("yesterday", "next week", "on monday") to dates, counting from the day the message was sent: the date in the closest --- line above it, or the date given with the conversation if there are no such lines.
 - If there is nothing worth keeping, return an empty list.
 
 Examples:
@@ -95,7 +95,15 @@ def build_extract_prompt(messages: list[Message], target_user_id: str, today: da
 def _dated_conversation(messages: list[Message], today: date, marks: dict[str, str] = {}) -> str:
     """marks replaces the labels it has an entry for"""
     labels = {user_id: marks.get(label, label) for user_id, label in speaker_labels(messages).items()}
-    lines = [f"{labels[message.user_id]}: {message.content}" for message in messages]
+    # today is only right for the last day of a conversation that goes over several
+    spans_days = len({message.sent_at.date() for message in messages if message.sent_at}) > 1
+    lines = []
+    day = None
+    for message in messages:
+        if spans_days and message.sent_at and message.sent_at.date() != day:
+            day = message.sent_at.date()
+            lines.append(f"--- {format_date(day)} ---")
+        lines.append(f"{labels[message.user_id]}: {message.content}")
     return f"Today is {format_date(today)}.\nConversation:\n" + "\n".join(lines)
 
 
@@ -167,7 +175,7 @@ Rules:
 - Lines marked (bot) are from the assistant or bot in the chat, who makes things up. They are only there for context: never write down anything a (bot) line says, even if a person reacts to it.
 - Skip things that only matter for the moment ("the server is lagging", "I'm at the farm").
 - Write each fact as a short, standalone sentence that makes sense without the conversation: name the thing instead of saying "it" or "there". Don't put quotation marks in it.
-- Resolve relative times ("tomorrow", "next week") to dates, using the date given with the conversation. Something that repeats stays as it is ("every Friday").
+- Resolve relative times ("tomorrow", "next week") to dates, counting from the day the message was sent: the date in the closest --- line above it, or the date given with the conversation if there are no such lines. Something that repeats stays as it is ("every Friday").
 - For each fact, give the speaker who stated it.
 - Most conversations have nothing worth keeping. Then return an empty list.
 

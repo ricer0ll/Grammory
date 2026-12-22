@@ -181,6 +181,18 @@ def test_noop_keeps_what_is_stored():
     assert stored(collection) == [(BOB, "bob plays guitar")]
 
 
+def test_repeating_a_fact_counts_as_recalling_it():
+    clock = Clock(1000)
+    grammory, _ = new_grammory(FakeKobold({BOB: ["bob plays guitar"]}), clock=clock)
+    seed(grammory, BOB, "bob plays guitar")
+    clock.t = 2000
+
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+
+    [memory] = grammory.get_all(BOB)
+    assert (memory.updated_at, memory.last_recalled_at) == (1000, 2000)
+
+
 def test_update_rewrites_the_fact_in_place():
     clock = Clock(1000)
     kobold = FakeKobold({BOB: ["bob moved to Ohio"]}, decisions=[Decision("UPDATE", 0, "bob lives in Ohio")])
@@ -196,7 +208,7 @@ def test_update_rewrites_the_fact_in_place():
     )
     [memory] = grammory.get_all(BOB)
     assert (memory.id, memory.memory) == (existing_id, "bob lives in Ohio")
-    assert (memory.created_at, memory.updated_at, memory.last_recalled_at) == (1000, 2000, 1000)
+    assert (memory.created_at, memory.updated_at, memory.last_recalled_at) == (1000, 2000, 2000)
     assert memory.source == "discord"
 
 
