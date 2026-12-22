@@ -1,4 +1,4 @@
-from grammory import Decision, Fact, KoboldInterface, Message, Statement
+from grammory import Decision, Episode, Fact, KoboldInterface, Message, Statement
 
 
 class FakeKobold(KoboldInterface):
@@ -11,12 +11,17 @@ class FakeKobold(KoboldInterface):
         error: Exception | None = None,
         reconcile_error: Exception | None = None,
         statements: list[Statement] | None = None,
+        episodes: list[Episode] | None = None,
+        description: str = "",
     ):
         self.facts = facts or {}
         self.decisions = list(decisions or [])
         self.error = error
         self.reconcile_error = reconcile_error
         self.statements = statements or []
+        self.episodes = episodes or []
+        self.description = description
+        self.described: list[tuple[list[Message], list[str], str | None]] = []
         self.calls: list[tuple[list[Message], str | list[str]]] = []
         self.reconcile_calls: list[tuple[str, list[str]]] = []
 
@@ -40,3 +45,15 @@ class FakeKobold(KoboldInterface):
 
     def reconcile_knowledge(self, fact: str, existing: list[str]) -> Decision:
         return self.reconcile(fact, existing)
+
+    def extract_episodes(self, messages: list[Message], user_ids: list[str]) -> list[Episode]:
+        self.calls.append((list(messages), user_ids))
+        if self.error:
+            raise self.error
+        return list(self.episodes)
+
+    def describe(self, messages: list[Message], facts: list[str], previous: str | None) -> str:
+        self.described.append((list(messages), facts, previous))
+        if self.error:
+            raise self.error
+        return self.description

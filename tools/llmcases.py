@@ -127,6 +127,30 @@ def knowledge(
     return Case(name, run)
 
 
+def episodes(name: str, messages: list[Message], check: Callable[[list[str]], str]) -> Case:
+    """Everyone but Miko is in the conversation."""
+
+    def run(kobold: KoboldClient) -> tuple[object, str]:
+        speakers = list(dict.fromkeys(m.user_id for m in messages if m.user_id != MIKO))
+        found = kobold.extract_episodes(messages, speakers)
+        texts = [e.text for e in found]
+        return found, check(texts) or _leaks_ids(texts, messages)
+
+    return Case(name, run)
+
+
+def impression(
+    name: str, messages: list[Message], facts: list[str], previous: str | None, check: Callable[[list[str]], str]
+) -> Case:
+    def run(kobold: KoboldClient) -> tuple[object, str]:
+        text = kobold.describe(messages, facts, previous)
+        if not text:
+            return text, "no whole sentence"
+        return text, check([text]) or _leaks_ids([text], messages)
+
+    return Case(name, run)
+
+
 def reconcile_knowledge(name: str, fact: str, existing: list[str], check: Callable[[Decision], str]) -> Case:
     def run(kobold: KoboldClient) -> tuple[object, str]:
         decision = kobold.reconcile_knowledge(fact, existing)
@@ -446,5 +470,47 @@ CASES = [
         "Movie night is cancelled for good",
         ["Griefing at spawn is against the rules", "Movie night is every Friday"],
         _decides("DELETE", "UPDATE", index=2),
+    ),
+
+    episodes(
+        "episodes/something-happened",
+        [
+            _msg(B, "bob", "ALICE THE VILLAGERS ARE ALL DEAD"),
+            _msg(A, "alice", "what do you mean all"),
+            _msg(B, "bob", "a zombie got in the trading hall. every single one"),
+            _msg(MIKO, "Miko", "I ate them"),
+            _msg(A, "alice", "we spent two weeks on that hall im gonna cry"),
+            _msg(B, "bob", "i forgot to put the door back. im so sorry"),
+        ],
+        _mentions("bob", "villager", none_of=("ate",)),
+    ),
+    episodes(
+        "episodes/small-talk",
+        [
+            _msg(A, "alice", "hey"),
+            _msg(B, "bob", "yo whats up"),
+            _msg(A, "alice", "not much, bored. you?"),
+            _msg(B, "bob", "same lol"),
+            _msg(MIKO, "Miko", "riveting"),
+            _msg(A, "alice", "gonna make food brb"),
+        ],
+        _empty,
+    ),
+    impression(
+        "impression/facts-win-over-the-last-one",
+        [
+            _msg(B, "bob", "night shift again. kill me"),
+            _msg(B, "bob", "ok but the new kitten did a backflip off the fridge"),
+        ],
+        ["bob is a nurse", "bob has a kitten"],
+        "bob is a teacher who loves hiking.",
+        _mentions("bob", "nurse", none_of=("teacher",)),
+    ),
+    impression(
+        "impression/nothing-made-up",
+        [_msg(B, "bob", "lol"), _msg(B, "bob", "anyone wanna play"), _msg(B, "bob", "ok np")],
+        [],
+        None,
+        _mentions("bob", none_of=("nurse", "student", "years old", "lives in")),
     ),
 ]

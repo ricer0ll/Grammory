@@ -1,9 +1,10 @@
 import uuid
+from datetime import datetime
 
 import chromadb
 import pytest
 
-from grammory import Decision, KnowledgeBase, KoboldError, Message, Statement
+from grammory import Decision, Episode, KnowledgeBase, KoboldError, Message, Statement
 from fakekobold import FakeKobold
 
 ALICE, BOB, MIKO = "1", "2", "discord:9"
@@ -155,4 +156,50 @@ def test_prune_mark_recalled_and_delete():
     with pytest.raises(KeyError):
         base.delete(ids[2])
     assert base.delete_idle(1301) == 1
+    assert base.get_all() == []
+
+
+def test_episodes_are_dated_and_kept_with_the_facts():
+    kobold = FakeKobold(episodes=[Episode("bob fell in lava", [BOB, ALICE], 3)])
+    base = new_base(kobold)
+    late = [Message(BOB, "bob", "AAAA", datetime(2026, 12, 20, 23, 0)), Message(ALICE, "alice", "lol", datetime(2026, 12, 21, 0, 5))]
+
+    [added] = base.add_episodes(late, [ALICE, BOB], source="minecraft")
+
+    assert kobold.calls == [(late, [ALICE, BOB])]
+    [stored] = base.get_all()
+    assert stored == added
+    assert (stored.fact, stored.kind) == ("On Sunday, December 20, 2026: bob fell in lava", "episode")
+    assert (stored.stated_by, stored.source, stored.importance) == ([BOB, ALICE], "minecraft", 3)
+    assert base.search("lava")[0].id == added.id
+
+    [undated] = base.add_episodes(CHAT, [ALICE, BOB])
+    assert undated.fact == "bob fell in lava"
+
+
+def test_learning_never_changes_an_episode():
+    kobold = FakeKobold(episodes=[Episode("the base blew up", [BOB])])
+    base = new_base(kobold)
+    base.add_episodes(CHAT, [BOB])
+
+    assert learn(base, "the base blew up").action == "ADD"  # not even a word for word duplicate
+    assert kobold.reconcile_calls == []
+    learn(base, "The base is rebuilt")
+    assert kobold.reconcile_calls == [("The base is rebuilt", ["the base blew up"])]  # the fact alone
+    assert [k.kind for k in base.get_all()] == ["episode", "fact", "fact"]
+
+
+def test_forget_speaker_deletes_the_episodes_they_are_in():
+    kobold = FakeKobold(episodes=[Episode("bob and alice fought", [BOB, ALICE]), Episode("alice won", [ALICE])])
+    base = new_base(kobold)
+    base.add_episodes(CHAT, [ALICE, BOB])
+
+    assert base.forget_speaker(BOB) == 1
+    assert [k.fact for k in base.get_all()] == ["alice won"]
+
+
+def test_episode_failure_stores_nothing_and_raises():
+    base = new_base(FakeKobold(error=KoboldError("down")))
+    with pytest.raises(KoboldError):
+        base.add_episodes(CHAT, [ALICE])
     assert base.get_all() == []

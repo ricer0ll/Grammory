@@ -14,6 +14,11 @@ log = logging.getLogger(__name__)
 
 # How many of a user's most similar stored facts a new fact is reconciled against
 DEFAULT_RECONCILE_CANDIDATES = 5
+# What an impression is drawn from, at most
+IMPRESSION_FACTS = 30
+IMPRESSION_MESSAGES = 60
+
+_NOT_IMPRESSION = {"kind": {"$ne": "impression"}}
 
 
 class Grammory(FactStore):
@@ -86,7 +91,7 @@ class Grammory(FactStore):
 
     def _similar(self, user_id: str, fact: str) -> list[Memory]:
         result = self.collection.query(
-            query_texts=[fact], where={"user_id": user_id}, n_results=self.reconcile_candidates
+            query_texts=[fact], where={"$and": [{"user_id": user_id}, _NOT_IMPRESSION]}, n_results=self.reconcile_candidates
         )
         return [
             _memory(id, document, metadata, distance)
@@ -138,7 +143,8 @@ class Grammory(FactStore):
         self.collection.update(ids=[memory_id], documents=[text], metadatas=[metadata])
 
     def search(self, query: str, filters: dict | None = None, n_results: int = 3) -> SearchResults:
-        result = self.collection.query(query_texts=[query], where=filters, n_results=n_results)
+        where = {"$and": [filters, _NOT_IMPRESSION]} if filters else _NOT_IMPRESSION
+        result = self.collection.query(query_texts=[query], where=where, n_results=n_results)
         return SearchResults(results=[
             _memory(id, document, metadata, distance)
             for id, document, metadata, distance in zip(
@@ -147,13 +153,49 @@ class Grammory(FactStore):
         ])
 
     def get_all(self, user_id: str) -> list[Memory]:
-        """Every fact stored about a user, oldest first."""
-        result = self.collection.get(where={"user_id": user_id})
+        """Every fact stored about a user, oldest first. Their impression isn't one."""
+        result = self.collection.get(where={"$and": [{"user_id": user_id}, _NOT_IMPRESSION]})
         memories = [
             _memory(id, document, metadata)
             for id, document, metadata in zip(result["ids"], result["documents"], result["metadatas"])
         ]
         return sorted(memories, key=lambda m: (m.created_at, m.id))
+
+    def update_impression(self, messages: list[Message], user_id: str) -> Memory | None:
+        """Describe who a user is overall, in 2-3 sentences, from their stored facts, their previous
+        impression and what they said lately. messages are only theirs, in order. One kobold call.
+
+        There's one impression per user, apart from their facts: search, get_all and prune leave it
+        out, while delete, delete_idle, delete_all and mark_recalled cover it. Returns None, and keeps
+        the previous one, if there's nothing to go on or the model gave no whole sentence.
+        """
+        if not messages:
+            return None
+        facts = sorted(self.get_all(user_id), key=lambda m: (-m.importance, -m.updated_at))[:IMPRESSION_FACTS]
+        previous = self.impression(user_id)
+        text = self.kobold_client.describe(
+            messages[-IMPRESSION_MESSAGES:], [m.memory for m in facts], previous.memory if previous else None
+        )
+        if not text:
+            log.warning("no impression of user=%s", user_id)
+            return previous
+        metadata = {"user_id": user_id, "kind": "impression", "source": "", "importance": 3, **new_times(self.now())}
+        if previous:
+            metadata["created_at"] = previous.created_at
+        self.collection.upsert(ids=[_impression_id(user_id)], documents=[text], metadatas=[metadata])
+        log.info("impression user=%s old=%r new=%r", user_id, previous and previous.memory, text)
+        return self.impression(user_id)
+
+    def impression(self, user_id: str) -> Memory | None:
+        """Who a user is overall, if update_impression has described them."""
+        result = self.collection.get(ids=[_impression_id(user_id)])
+        if not result["ids"]:
+            return None
+        return _memory(result["ids"][0], result["documents"][0], result["metadatas"][0])
+
+    def drop_impression(self, user_id: str) -> None:
+        """Forget a user's impression, e.g. because it may repeat a fact they had deleted."""
+        self.collection.delete(ids=[_impression_id(user_id)])
 
     def update(self, memory_id: str, text: str) -> None:
         """Reword a stored fact. Raises KeyError if there's no such fact."""
@@ -161,7 +203,8 @@ class Grammory(FactStore):
         self._rewrite(memory_id, text, None)
 
     def delete_all(self, user_id: str) -> int:
-        """Forget everything about a user. Returns how many facts were deleted."""
+        """Forget everything about a user. Returns how many facts were deleted, their impression
+        included."""
         ids = self.collection.get(where={"user_id": user_id}, include=[])["ids"]
         if ids:
             self.collection.delete(ids=ids)
@@ -171,6 +214,10 @@ class Grammory(FactStore):
         """Keep at most max_facts facts about a user, dropping the least recently recalled first
         (trivia sooner, what matters a lot later, the oldest first among equals). Returns how many were deleted."""
         return self._drop_least_recalled(self.get_all(user_id), max_facts)
+
+
+def _impression_id(user_id: str) -> str:
+    return f"impression-{user_id}"
 
 
 def _exact_duplicate(fact: str, similar: list[Memory]) -> Decision | None:

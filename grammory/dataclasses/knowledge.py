@@ -1,7 +1,21 @@
 from dataclasses import dataclass, field
+from typing import Literal
 
 from .decision import Action
 from .fact import DEFAULT_IMPORTANCE
+
+
+# A "fact" is something true, an "episode" something that happened in a conversation
+Kind = Literal["fact", "episode"]
+
+
+@dataclass
+class Episode:
+    """Something that happened in a conversation, and the user_ids of the people in it."""
+
+    text: str
+    people: list[str]
+    importance: int = DEFAULT_IMPORTANCE
 
 
 @dataclass
@@ -23,9 +37,10 @@ class KnowledgeFact:
     updated_at: int
     last_recalled_at: int
     source: str = ""
-    # user_ids of everyone who stated the fact as it now reads
+    # user_ids of everyone who stated the fact as it now reads, or who's in the episode
     stated_by: list[str] = field(default_factory=list)
     importance: int = DEFAULT_IMPORTANCE
+    kind: Kind = "fact"
     distance: float | None = None  # only set on search results
 
 

@@ -420,3 +420,63 @@ def test_old_string_timestamps_read_as_zero():
 
     [memory] = grammory.get_all(BOB)
     assert (memory.created_at, memory.updated_at, memory.last_recalled_at, memory.source) == (0, 0, 0, "")
+
+
+# --- impressions ---
+
+BOBS = [Message(BOB, "bob", "woof")]
+
+
+def test_impression_is_apart_from_the_facts():
+    clock = Clock(10)
+    kobold = FakeKobold({BOB: ["bob is a nurse who likes dogs"]}, description="bob is a nurse who likes dogs.")
+    grammory, collection = new_grammory(kobold, clock=clock)
+    grammory._insert(BOB, "trivia", "", 1)
+    grammory._insert(BOB, "matters", "", 3)
+    seed(grammory, ALICE, "alice's")
+    assert grammory.impression(BOB) is None
+
+    made = grammory.update_impression(BOBS, BOB)
+
+    assert kobold.described == [(BOBS, ["matters", "trivia"], None)]
+    assert (made.memory, made.user_id, made.importance) == ("bob is a nurse who likes dogs.", BOB, 3)
+    assert grammory.impression(BOB) == made
+    assert len(grammory.get_all(BOB)) == 2
+    assert len(grammory.search("nurse dogs", filters={"user_id": BOB}, n_results=9).results) == 2
+    assert len(grammory.search("nurse dogs", n_results=9).results) == 3
+    assert grammory.prune(BOB, 0) == 2
+    # nor is a fact taken for a repeat of it
+    [change] = grammory.add_user_fact(BOBS, user_ids=[BOB])
+    assert change.action == "ADD"
+
+
+def test_impression_builds_on_the_last_one():
+    clock = Clock(10)
+    kobold = FakeKobold(description="bob is quiet.")
+    grammory, _ = new_grammory(kobold, clock=clock)
+    grammory.update_impression(BOBS, BOB)
+    clock.t = 20
+    kobold.description = "bob is loud."
+
+    made = grammory.update_impression(BOBS * 100, BOB)
+
+    assert kobold.described[1][2] == "bob is quiet."
+    assert len(kobold.described[1][0]) == 60
+    assert (made.memory, made.created_at, made.updated_at) == ("bob is loud.", 10, 20)
+
+    kobold.description = ""  # nothing usable: the last one stays
+    assert grammory.update_impression(BOBS, BOB) == made
+    assert grammory.update_impression([], BOB) is None
+
+
+def test_forgetting_an_impression():
+    grammory, collection = new_grammory(FakeKobold(description="bob is quiet."))
+    seed(grammory, BOB, "a")
+    grammory.update_impression(BOBS, BOB)
+    grammory.drop_impression(BOB)
+    grammory.drop_impression(BOB)
+    assert grammory.impression(BOB) is None
+
+    grammory.update_impression(BOBS, BOB)
+    assert grammory.delete_all(BOB) == 2
+    assert collection.count() == 0

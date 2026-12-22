@@ -70,6 +70,19 @@ grammory.delete_idle(before=int(time.time()) - 180 * 86400)  # forget facts unus
 
 Each `Memory` carries `created_at`, `updated_at` and `last_recalled_at` as epoch seconds, plus its `importance` and the `source` it came from, so they can be filtered on with Chroma `where` clauses (e.g. to prune facts that haven't been recalled in months).
 
+## Impressions
+
+An impression is 2-3 sentences on who a user is overall, kept apart from their facts:
+
+```python
+# messages: only theirs. One LLM call, given their stored facts and the previous impression too.
+grammory.update_impression([m for m in messages if m.user_id == "8f3a01"], "8f3a01")
+grammory.impression("8f3a01")        # a Memory, or None
+grammory.drop_impression("8f3a01")   # e.g. when they had a fact deleted, which it may repeat
+```
+
+`search`, `get_all` and `prune` leave impressions out. `delete_all`, `delete_idle` and `mark_recalled` cover them.
+
 ## Knowledge base
 
 `KnowledgeBase` keeps facts that aren't about one person: places, plans, rules, shared projects, names for things. It's one base for the whole group, in a collection of its own, and works like the person memories: one LLM call per window extracts facts, and each is reconciled against the most similar stored ones.
@@ -88,6 +101,16 @@ knowledge.forget_speaker("8f3a01")                   # forget what only this per
 ```
 
 Each `KnowledgeFact` lists who stated it as it now reads in `stated_by`: someone repeating a fact is added, and someone changing it replaces the others.
+
+### Episodes
+
+`add_episodes` writes down what happened in a conversation, if it's worth remembering, as at most two dated entries for every 100 messages: "On Sunday, December 20, 2026: ...". They're kept, searched, pruned and deleted with the facts, with `kind` set to `"episode"` and the people involved in `stated_by`.
+
+```python
+knowledge.add_episodes(messages, user_ids=["8f3a01"], source="discord")
+```
+
+Episodes are never reconciled, so add each conversation only once. `forget_speaker` deletes every episode the person is in.
 
 ## Checking the prompt against a real model
 

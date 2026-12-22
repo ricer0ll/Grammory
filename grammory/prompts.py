@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date
 from .dataclasses import Message
 
@@ -270,3 +271,88 @@ New fact: Movie night is cancelled for good
 Decision: DELETE 2
 
 Decide for the stored facts and new fact you are given, in the format shown above."""
+
+
+EPISODES_SYSTEM_PROMPT = """You keep a diary for a group of friends who chat on a Discord server and play on a Minecraft server together. You read a chat conversation and write down what happened in it that the group would still bring up weeks later.
+
+Worth writing down: something funny, a fight or argument, good or bad news, something they did together, an adventure or disaster in a game, a decision, someone joining or leaving.
+
+Rules:
+- Write each one as one or two short sentences that make sense without the conversation. Say who did what, by the names shown in the conversation. Don't put quotation marks in it.
+- Only write what the conversation shows. Don't guess at anything, and don't add details.
+- Lines marked (bot) are from a chat bot in the group. What it did in the chat can be part of what happened, but the things it claims are made up: never write them down as true.
+- Don't write the date.
+- For each one, give the people in it.
+- Rate how much each one matters: 1 for a small moment, 2 for something they'd bring up again, 3 for something nobody in it would forget.
+- At most two. Most conversations are small talk, questions and answers. Then return an empty list.
+
+Examples:
+
+Today is Friday, March 14, 2025.
+Conversation:
+alice: anyone on?
+bob: later maybe, got homework
+alice: k
+Speakers: alice, bob
+Output: {"episodes": []}
+
+Today is Friday, March 14, 2025.
+Conversation:
+carl: WHO LEFT THE GATE OPEN
+dana: ...
+carl: a creeper blew up the entire storage room dana
+dana: ok it was me im so sorry
+carl: we lost like 4 chests of diamonds
+Miko (bot): dana.exe has stopped working
+dana: ill help rebuild tonight i promise
+Speakers: carl, dana
+Output: {"episodes": [{"episode": "dana left the gate open and a creeper blew up the storage room, losing 4 chests of diamonds. carl was furious, and dana promised to help rebuild.", "people": ["carl", "dana"], "importance": 3}]}
+
+Write down what happened in the conversation you are given, and return it in the JSON format shown above."""
+
+# Characters of one message shown to episode and impression calls, which read more messages at once
+MAX_LINE = 240
+
+
+def build_episodes_prompt(messages: list[Message], speakers: list[str], today: date) -> str:
+    """speakers are labels, as speaker_labels gives them. Everyone else is marked as a bot."""
+    return build_knowledge_prompt([_shortened(m) for m in messages], speakers, today)
+
+
+def _shortened(message: Message) -> Message:
+    if len(message.content) <= MAX_LINE:
+        return message
+    return replace(message, content=message.content[:MAX_LINE] + "...")
+
+
+IMPRESSION_SYSTEM_PROMPT = """You describe who a person is to someone who is about to talk to them. You are given facts known about the person, how they were described before, if they were, and some of their latest chat messages.
+
+Rules:
+- Write 2 or 3 short sentences: who they are, what they're into, and what they're like to talk to.
+- The facts are right. If the earlier description says something else, or something that isn't in the facts or messages any more, go with the facts.
+- Take what they're like from how they write. Don't make anything up, and don't describe single messages.
+- Keep what still holds from the earlier description. People don't change overnight.
+- Use the person's name, and don't use quotation marks.
+
+Example:
+
+Person: dana
+Facts:
+- dana is a nurse
+- dana has a cat called Pickle
+- dana is learning to weld
+Described before: dana is a nurse with a cat, and works at a bakery. They keep to themselves.
+Latest messages:
+lol absolutely not
+i will weld that gate shut myself
+who fed pickle twice. confess
+Output: dana is a nurse with a cat called Pickle, and is learning to weld. They're dry and blunt in chat, but it's all in good fun.
+
+Describe the person you are given, in the same way."""
+
+
+def build_impression_prompt(messages: list[Message], facts: list[str], previous: str | None) -> str:
+    said = "\n".join(_shortened(m).content for m in messages)
+    known = "\n".join(f"- {fact}" for fact in facts) or "- none yet"
+    before = f"Described before: {previous}\n" if previous else ""
+    return f"Person: {messages[-1].name}\nFacts:\n{known}\n{before}Latest messages:\n{said}"

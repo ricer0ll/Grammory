@@ -33,10 +33,6 @@ def reconcile_grammar(existing_count: int) -> str:
 def knowledge_grammar(speakers: list[str]) -> str:
     """GBNF for {"facts": [{"fact": string, "said_by": speaker, "importance": 1-3}, ...]}. Only the given speakers can
     be named, so nothing the assistant said can be passed off as someone's statement."""
-    # each speaker as a JSON string, escaped again for a GBNF literal
-    names = " | ".join(
-        '"' + json.dumps(name, ensure_ascii=False).replace("\\", "\\\\").replace('"', '\\"') + '"' for name in speakers
-    )
     return "\n".join([
         _CHAR,
         r"""fact ::= "{" space "\"fact\"" space ":" space string "," space said-by "," space importance "}" space""",
@@ -44,6 +40,33 @@ def knowledge_grammar(speakers: list[str]) -> str:
         _ROOT,
         r"""said-by ::= "\"said_by\"" space ":" space speaker space""",
         _SPACE,
-        f"speaker ::= {names}",
+        _speaker_rule(speakers),
         _STRING,
     ])
+
+
+# At most two episodes per conversation, so small talk isn't padded out into events
+def episodes_grammar(speakers: list[str]) -> str:
+    """GBNF for {"episodes": [{"episode": string, "people": [speaker, ...], "importance": 1-3}, ...]}"""
+    return "\n".join([
+        _CHAR,
+        r'''episode ::= "{" space "\"episode\"" space ":" space string "," space people "," space importance "}" space''',
+        _IMPORTANCE,
+        r'''people ::= "\"people\"" space ":" space "[" space speaker space ("," space speaker space)* "]" space''',
+        r'''root ::= "{" space "\"episodes\"" space ":" space "[" space (episode ("," space episode)?)? "]" space "}"''',
+        _SPACE,
+        _speaker_rule(speakers),
+        _STRING,
+    ])
+
+
+# Free text on one line, without the brackets a chat prompt may use for its own notes
+IMPRESSION_GRAMMAR = r"root ::= [^\n\[\]]+"
+
+
+def _speaker_rule(speakers: list[str]) -> str:
+    # each speaker as a JSON string, escaped again for a GBNF literal
+    names = " | ".join(
+        '"' + json.dumps(name, ensure_ascii=False).replace("\\", "\\\\").replace('"', '\\"') + '"' for name in speakers
+    )
+    return f"speaker ::= {names}"

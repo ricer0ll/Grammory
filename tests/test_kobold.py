@@ -235,3 +235,57 @@ def test_knowledge_grammar_escapes_names():
 )
 def test_parse_statements(text, want):
     assert parse_statements(text, {"bob": "2"}) == want
+
+
+# --- episodes and impressions ---
+
+from grammory import Episode
+from grammory.grammar import IMPRESSION_GRAMMAR, episodes_grammar
+from grammory.kobold import IMPRESSION_MAX_LENGTH, parse_episodes, whole_sentences
+from grammory.prompts import EPISODES_SYSTEM_PROMPT, IMPRESSION_SYSTEM_PROMPT, MAX_LINE
+
+
+def test_extract_episodes():
+    session = FakeSession(generation(
+        '{"episodes": [{"episode": "bob fell in lava", "people": ["bob", "bob"], "importance": 3}]}'
+    ))
+    messages = [Message("1", "bob", "x" * (MAX_LINE + 1)), Message("9", "Miko", "lol")]
+
+    assert client(session).extract_episodes(messages, ["1"]) == [Episode("bob fell in lava", ["1"], 3)]
+
+    [req] = session.requests
+    assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + EPISODES_SYSTEM_PROMPT
+    assert req["json"]["grammar"] == episodes_grammar(["bob"])
+    assert f"bob: {'x' * MAX_LINE}...\nMiko (bot): lol\nSpeakers: bob" in req["json"]["prompt"]
+
+
+def test_parse_episodes_drops_what_is_malformed():
+    text = '{"episodes": [{"episode": "a", "people": ["Miko"]}, {"episode": 3, "people": ["bob"]}, "a", {"episode": "b"}]}'
+    assert parse_episodes(text, {"bob": "2"}) == []
+    assert parse_episodes('{"facts": []}', {"bob": "2"}) == []
+
+
+def test_describe():
+    session = FakeSession(generation(" bob is a nurse. bob likes dogs. bob is al"))
+    messages = [Message("2", "bob", "woof"), Message("2", "bob", "night shift again")]
+
+    assert client(session).describe(messages, ["bob is a nurse"], "bob is quiet.") == "bob is a nurse. bob likes dogs."
+
+    [req] = session.requests
+    assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + IMPRESSION_SYSTEM_PROMPT
+    assert (req["json"]["grammar"], req["json"]["max_length"]) == (IMPRESSION_GRAMMAR, IMPRESSION_MAX_LENGTH)
+    assert req["json"]["prompt"] == (
+        BOS_TOKEN + "Person: bob\nFacts:\n- bob is a nurse\nDescribed before: bob is quiet.\n"
+        "Latest messages:\nwoof\nnight shift again" + EOS_TOKEN
+    )
+    client(session).describe(messages, [], None)
+    assert "Facts:\n- none yet\nLatest messages:" in session.requests[1]["json"]["prompt"]
+
+
+@pytest.mark.parametrize(
+    "text, want",
+    [("One. Two.", "One. Two."), ("One. Two. Three is long.", "One. Two."), ("v1.5 is out! ok", "v1.5 is out!"),
+     ("no end", ""), ("", "")],
+)
+def test_whole_sentences(text, want):
+    assert whole_sentences(text, 12) == want
