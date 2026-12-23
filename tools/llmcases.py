@@ -457,6 +457,15 @@ CASES = [
         said_by=A,
     ),
     knowledge(
+        "knowledge/plans-on-a-weekday",
+        [
+            _msg(A, "alice", "we're doing a build contest on saturday"),
+            _msg(B, "bob", "nice"),
+        ],
+        _mentions("contest", "december 26"),
+        said_by=A,
+    ),
+    knowledge(
         "knowledge/in-joke",
         [
             _msg(B, "bob", "we're calling the nether hub the subway from now on"),

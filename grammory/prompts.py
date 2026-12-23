@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import date
 from .dataclasses import Message
+from .dates import format_date, resolve_dates
 
 EXTRACT_FACTS_SYSTEM_PROMPT = """You are a Personal Information Organizer. You read a chat conversation and pull out facts about one person in it, the target, so they can be remembered in future conversations.
 
@@ -88,13 +89,15 @@ def speaker_labels(messages: list[Message]) -> dict[str, str]:
     return labels
 
 
-def format_date(day: date) -> str:
-    return f"{day:%A, %B} {day.day}, {day.year}"
+def _with_dates(messages: list[Message], today: date) -> list[Message]:
+    return [
+        replace(m, content=resolve_dates(m.content, m.sent_at.date() if m.sent_at else today)) for m in messages
+    ]
 
 
 def build_extract_prompt(messages: list[Message], target_user_id: str, today: date) -> str:
     target = speaker_labels(messages)[target_user_id]
-    return f"{_dated_conversation(messages, today)}\nTarget: {target}"
+    return f"{_dated_conversation(_with_dates(messages, today), today)}\nTarget: {target}"
 
 
 def _dated_conversation(messages: list[Message], today: date, marks: dict[str, str] = {}) -> str:
@@ -259,7 +262,7 @@ def build_knowledge_prompt(
     """speakers are labels, as speaker_labels gives them. Everyone else is marked as a bot. others are
     the names of people the conversation talks about who aren't in it."""
     people = ", ".join([*speakers, *others])
-    return f"{_marked_conversation(messages, speakers, today)}\nPeople: {people}"
+    return f"{_marked_conversation(_with_dates(messages, today), speakers, today)}\nPeople: {people}"
 
 
 def _marked_conversation(messages: list[Message], speakers: list[str], today: date) -> str:

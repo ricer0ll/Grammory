@@ -32,10 +32,10 @@ def test_a_conversation_over_several_days_shows_the_dates():
         "Conversation:\n"
         "alice: undated\n"
         "--- Friday, December 18, 2026 ---\n"
-        "alice: my birthday was yesterday\n"
+        "alice: my birthday was Thursday, December 17, 2026\n"
         "bob: nice\n"
         "--- Sunday, December 20, 2026 ---\n"
-        "bob: movie tomorrow?\n"
+        "bob: movie Monday, December 21, 2026?\n"
         "Target: alice"
     )
     assert "---" not in build_extract_prompt(messages[:3], "1", date(2026, 12, 18))
