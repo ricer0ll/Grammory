@@ -9,13 +9,16 @@ import requests
 from pydantic import ValidationError
 
 from .dataclasses import DEFAULT_IMPORTANCE, MAX_IMPORTANCE, MIN_IMPORTANCE, Decision, Episode, Fact, Message, Statement
-from .grammar import FACTS_GRAMMAR, GROUP, LINE_GRAMMAR, episodes_grammar, knowledge_grammar, reconcile_grammar
+from .grammar import TOPICS_GRAMMAR, FACTS_GRAMMAR, GROUP, LINE_GRAMMAR, episodes_grammar, knowledge_grammar, reconcile_grammar
 from .models import TextCompletionRequest, TextCompletionResponse
 from .grounding import only_from_bot
+from .matching import check_target, related, same_topic, sounds_like_a_change
 from .prompts import (
     EPISODES_SYSTEM_PROMPT,
     EXTRACT_FACTS_SYSTEM_PROMPT,
     EXTRACT_KNOWLEDGE_SYSTEM_PROMPT,
+    TOPICS_SYSTEM_PROMPT,
+    build_topics_prompt,
     IMPRESSION_SYSTEM_PROMPT,
     NOTHING,
     RECONCILE_KNOWLEDGE_SYSTEM_PROMPT,
@@ -50,6 +53,11 @@ MAX_WEB = 300
 class KoboldError(Exception):
     """kobold couldn't be reached or sent back something that isn't a generation. Worth retrying
     the batch later."""
+
+
+# Stored facts asked about, one call each, when a new fact sounds like a change
+MAX_TOPIC_CHECKS = 2
+TOPICS_MAX_LENGTH = 60
 
 
 class KoboldInterface(ABC):
@@ -160,7 +168,18 @@ class KoboldClient(KoboldInterface):
             return Decision("ADD")
         prompt = build_reconcile_prompt(fact, existing)
         text = self.generate(system, prompt, reconcile_grammar(len(existing)), RECONCILE_MAX_LENGTH)
-        return parse_decision(text, len(existing))
+        return self._checked(parse_decision(text, len(existing)), fact, existing)
+
+    def _checked(self, decision: Decision, fact: str, existing: list[str]) -> Decision:
+        decision = check_target(decision, fact, existing)
+        if decision.action != "ADD" or not sounds_like_a_change(fact):
+            return decision
+        # the model tends to miss that something changed, but can tell what each fact is about
+        for index in related(fact, existing)[:MAX_TOPIC_CHECKS]:
+            prompt = build_topics_prompt(fact, existing[index])
+            if same_topic(self.generate(TOPICS_SYSTEM_PROMPT, prompt, TOPICS_GRAMMAR, TOPICS_MAX_LENGTH)):
+                return Decision("UPDATE", index, fact)
+        return decision
 
     def generate(self, system: str, prompt: str, grammar: str, max_length: int | None = None) -> str:
         """One GBNF-constrained text completion. Raises KoboldError if it fails."""

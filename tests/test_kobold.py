@@ -340,3 +340,19 @@ def test_extract_knowledge_drops_what_only_the_bot_said():
     found = client(FakeSession(generation(answer))).extract_knowledge(messages, ["2"])
 
     assert [f.fact for f in found] == ["The base is at 5, 5"]
+
+
+@pytest.mark.parametrize("answer, want", [
+    ("Old: where the base is | News: where base is", Decision("UPDATE", 0, "The base moved to the mesa")),
+    ("Old: what the base is like | News: where the base is", Decision("ADD")),
+])
+def test_a_missed_change_is_asked_about(monkeypatch, answer, want):
+    kobold = client(FakeSession())
+    answers, prompts = iter(["ADD", answer]), []
+    monkeypatch.setattr(kobold, "generate", lambda system, prompt, *rest: prompts.append(prompt) or next(answers))
+    stored = ["The base is in the plains", "Movie night is every Friday"]
+
+    assert kobold.reconcile_knowledge("The base moved to the mesa", stored) == want
+
+    # only about the fact it's related to
+    assert prompts[1:] == ["Old note: The base is in the plains\nNews: The base moved to the mesa"]

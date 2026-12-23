@@ -167,6 +167,42 @@ def build_reconcile_prompt(fact: str, existing: list[str]) -> str:
     return f"Stored facts:\n{stored}\nNew fact: {fact}"
 
 
+# It isn't asked whether they're the same: a small model names both topics right, then answers wrong
+TOPICS_SYSTEM_PROMPT = """You are given an old note and some news. Say in a few words what each one is about. If they are about the same thing, use the same words for both.
+
+Examples:
+
+Old note: The shop is on Main Street
+News: The shop moved to the harbour
+Old: where the shop is | News: where the shop is
+
+Old note: The shop sells bread
+News: The shop moved to the harbour
+Old: what the shop sells | News: where the shop is
+
+Old note: carl plays tennis
+News: carl quit tennis
+Old: carl playing tennis | News: carl playing tennis
+
+Old note: carl has a sister
+News: carl works at the library now
+Old: carl's family | News: carl's job
+
+Old note: The meeting is every Monday
+News: The meeting is on Tuesdays now
+Old: when the meeting is | News: when the meeting is
+
+Old note: The red bridge is at 10, 20
+News: The blue bridge moved to 50, 60
+Old: where the red bridge is | News: where the blue bridge is
+
+Answer for the note and news you are given, in the same way."""
+
+
+def build_topics_prompt(fact: str, stored: str) -> str:
+    return f"Old note: {stored}\nNews: {fact}"
+
+
 EXTRACT_KNOWLEDGE_SYSTEM_PROMPT = """You keep a shared notebook for a group of friends who chat on a Discord server and play on a Minecraft server together. You read a chat conversation and write down general facts that would be useful to know in future conversations, and news about people that others tell.
 
 Facts worth keeping:

@@ -30,6 +30,11 @@ def reconcile_grammar(existing_count: int) -> str:
     ])
 
 
+# What an old fact and a new one are about
+TOPICS_GRAMMAR = r"""root ::= "Old: " topic " | News: " topic
+topic ::= [^|\n]+"""
+
+
 # What a fact that isn't about one person is about
 GROUP = "the group"
 
