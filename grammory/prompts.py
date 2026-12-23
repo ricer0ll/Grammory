@@ -181,7 +181,8 @@ Rules:
 - Never write down what a speaker says about themselves: their likes, job, pets, health or plans of their own. Those are kept somewhere else. Also skip what anyone is doing right now, and gossip about how someone is ("bob is so annoying").
 - Lines marked (bot) are from the assistant or bot in the chat, who makes things up. They are only there for context: never write down anything a (bot) line says, even if a person reacts to it.
 - Skip things that only matter for the moment ("the server is lagging", "I'm at the farm").
-- Write each fact as a short, standalone sentence that makes sense without the conversation: name the thing instead of saying "it" or "there". Don't put quotation marks in it.
+- Write each fact as a short, standalone sentence. Each one is stored and read alone, without the conversation or the other facts, so name exactly what it's about in every fact, even if the fact before it already did. Never write "it", "there", "the update", "the event" or "the new one": say which one, with its full name and version or place, taken from the earlier messages.
+- Don't put quotation marks in a fact.
 - Resolve relative times ("tomorrow", "next week") to dates, counting from the day the message was sent: the date in the closest --- line above it, or the date given with the conversation if there are no such lines. Something that repeats stays as it is ("every Friday").
 - For each fact, give the speaker who stated it.
 - For each fact, say what it's about: the name of the person for news about somebody else, exactly as in the People line, and "the group" for everything else.
@@ -239,6 +240,15 @@ gina: ohhh that's why mine never do. I hate this game
 Speakers: gina, hank
 People: gina, hank, sam
 Output: {"facts": [{"fact": "sam got into nursing school", "said_by": "gina", "about": "sam", "importance": 3}, {"fact": "In Minecraft, villagers restock their trades twice a day, but only if they can reach their work block", "said_by": "hank", "about": "the group", "importance": 2}]}
+
+Today is Friday, March 14, 2025.
+Conversation:
+alice: terraria 1.5 is out
+alice: it adds a new boss and you can dye furniture now
+bob: oh nice. the boss drops wings too
+Speakers: alice, bob
+People: alice, bob
+Output: {"facts": [{"fact": "Terraria 1.5 is out", "said_by": "alice", "about": "the group", "importance": 2}, {"fact": "Terraria 1.5 adds a new boss and lets you dye furniture", "said_by": "alice", "about": "the group", "importance": 2}, {"fact": "The new boss in Terraria 1.5 drops wings", "said_by": "bob", "about": "the group", "importance": 1}]}
 
 Write down the facts from the conversation you are given, and return them in the JSON format shown above."""
 

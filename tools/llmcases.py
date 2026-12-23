@@ -218,6 +218,18 @@ def _empty(facts: list[str]) -> str:
     return "" if not facts else "expected no facts"
 
 
+def _every_fact_mentions(name: str, also: tuple[str, ...]) -> Callable[[list[str]], str]:
+    """Every fact names what it's about, so each makes sense alone, and together they mention also."""
+
+    def check(facts: list[str]) -> str:
+        vague = [f for f in facts if name.lower() not in f.lower()]
+        if vague:
+            return f"doesn't say {name!r}: {vague}"
+        return _mentions(*also)(facts)
+
+    return check
+
+
 def _mentions(*all_of: str, none_of: tuple[str, ...] = ()) -> Callable[[list[str]], str]:
     def check(facts: list[str]) -> str:
         text = " ".join(facts).lower()
@@ -416,6 +428,23 @@ CASES = [
         ],
         _mentions("trident", "monument"),
         said_by=B,
+    ),
+    knowledge(
+        "knowledge/follow-up-names-the-thing",
+        [
+            _msg(B, "bob", "minecraft 26.4 update is out now"),
+            _msg(B, "bob", "it introduces new biomes and blocks"),
+        ],
+        _every_fact_mentions("26.4", also=("biome", "block")),
+        said_by=B,
+    ),
+    knowledge(
+        "knowledge/follow-up-from-someone-else",
+        [
+            _msg(A, "alice", "we're doing a build contest on saturday"),
+            _msg(B, "bob", "yep and the winner gets a beacon"),
+        ],
+        _every_fact_mentions("contest", also=("beacon",)),
     ),
     knowledge(
         "knowledge/plans-with-a-date",
