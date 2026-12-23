@@ -4,7 +4,7 @@ from datetime import date, datetime
 import pytest
 import requests
 
-from grammory import KoboldClient, KoboldError, Message
+from grammory import Fact, KoboldClient, KoboldError, Message
 from grammory.grammar import FACTS_GRAMMAR
 from grammory.kobold import BOS_TOKEN, EOS_TOKEN, SYSTEM_BOS_TOKEN, parse_facts
 from grammory.prompts import EXTRACT_FACTS_SYSTEM_PROMPT
@@ -48,11 +48,11 @@ def client(session, today=date(2026, 12, 20)) -> KoboldClient:
 
 
 def test_extract_facts_sends_one_constrained_request():
-    session = FakeSession(generation('{"facts": ["bob is from Texas"]}'))
+    session = FakeSession(generation('{"facts": [{"fact": "bob is from Texas", "importance": 3}]}'))
 
     facts = client(session).extract_facts(CHAT, "222")
 
-    assert facts == ["bob is from Texas"]
+    assert facts == [Fact("bob is from Texas", 3)]
     assert len(session.requests) == 1
     req = session.requests[0]
     assert req["url"] == "http://kobold:5001/api/v1/generate"
@@ -102,15 +102,15 @@ def test_kobold_failures_raise_kobold_error(session):
 @pytest.mark.parametrize(
     "text, want",
     [
-        ('{"facts": ["a", "b"]}', ["a", "b"]),
+        ('{"facts": [{"fact": "a", "importance": 1}, {"fact": "b", "importance": 3}]}', [Fact("a", 1), Fact("b", 3)]),
         ('{"facts": []}', []),
-        ('{"facts": [" a ", "", "  "]}', ["a"]),
-        ('{"facts": ["a", 3, null]}', ["a"]),
-        ('{"facts": ["cut off', []),
+        ('{"facts": [{"fact": " a ", "importance": 2}, {"fact": "  ", "importance": 2}]}', [Fact("a")]),
+        ('{"facts": [{"fact": "a"}, {"fact": "b", "importance": 9}, {"fact": 3}, "c", null]}', [Fact("a"), Fact("b")]),
+        ('{"facts": [{"fact": "cut off', []),
         ('{"other": []}', []),
         ('["a"]', []),
     ],
-    ids=["facts", "empty", "blank", "non-strings", "truncated", "no-facts-key", "not-an-object"],
+    ids=["facts", "empty", "blank", "malformed", "truncated", "no-facts-key", "not-an-object"],
 )
 def test_parse_facts(text, want):
     assert parse_facts(text) == want
@@ -192,16 +192,33 @@ from grammory.prompts import EXTRACT_KNOWLEDGE_SYSTEM_PROMPT, RECONCILE_KNOWLEDG
 
 
 def test_extract_knowledge_maps_names_back_to_user_ids():
-    session = FakeSession(generation('{"facts": [{"fact": "The base is at 5, 5", "said_by": "sam (2)"}]}'))
+    session = FakeSession(generation('{"facts": [{"fact": "The base is at 5, 5", "said_by": "sam (2)", "importance": 3}]}'))
     messages = [Message("1", "sam", "where's the base"), Message("2", "sam", "5, 5"), Message("9", "Miko", "ok")]
 
     found = client(session).extract_knowledge(messages, ["1", "2", "absent"])
 
-    assert found == [Statement("The base is at 5, 5", "2")]
+    assert found == [Statement("The base is at 5, 5", "2", 3)]
     [req] = session.requests
     assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + EXTRACT_KNOWLEDGE_SYSTEM_PROMPT
     assert req["json"]["grammar"] == knowledge_grammar(["sam", "sam (2)"])  # Miko can't be named
-    assert req["json"]["prompt"].endswith("Miko (bot): ok\nSpeakers: sam, sam (2)" + EOS_TOKEN)
+    assert req["json"]["prompt"].endswith("Miko (bot): ok\nSpeakers: sam, sam (2)\nPeople: sam, sam (2)" + EOS_TOKEN)
+
+
+def test_extract_knowledge_tells_who_a_fact_is_about():
+    answer = '{"facts": [%s]}' % ", ".join(
+        '{"fact": "%s", "said_by": "sam", "about": "%s", "importance": 2}' % f
+        for f in (("a", "the group"), ("b", "Rob"), ("c", "sam"), ("d", "bob"))
+    )
+    session = FakeSession(generation(answer))
+    messages = [Message("1", "sam", "Rob moved"), Message("2", "bob", "nice")]
+
+    # bob is a speaker, so his name stays his
+    found = client(session).extract_knowledge(messages, ["1", "2"], {"Rob": "7", "bob": "8"})
+
+    assert [(f.fact, f.about) for f in found] == [("a", None), ("b", "7"), ("c", "1"), ("d", "2")]
+    [req] = session.requests
+    assert req["json"]["grammar"] == knowledge_grammar(["sam", "bob"], ["Rob"])
+    assert req["json"]["prompt"].endswith("Speakers: sam, bob\nPeople: sam, bob, Rob" + EOS_TOKEN)
 
 
 def test_extract_knowledge_with_nobody_to_believe_makes_no_call():
@@ -235,3 +252,107 @@ def test_knowledge_grammar_escapes_names():
 )
 def test_parse_statements(text, want):
     assert parse_statements(text, {"bob": "2"}) == want
+
+
+# --- episodes and impressions ---
+
+from grammory import Episode
+from grammory.grammar import LINE_GRAMMAR, episodes_grammar
+from grammory.kobold import IMPRESSION_MAX_LENGTH, parse_episodes, whole_sentences
+from grammory.prompts import EPISODES_SYSTEM_PROMPT, IMPRESSION_SYSTEM_PROMPT, MAX_LINE
+
+
+def test_extract_episodes():
+    session = FakeSession(generation(
+        '{"episodes": [{"episode": "bob fell in lava", "people": ["bob", "bob"], "importance": 3}]}'
+    ))
+    messages = [Message("1", "bob", "x" * (MAX_LINE + 1)), Message("9", "Miko", "lol")]
+
+    assert client(session).extract_episodes(messages, ["1"]) == [Episode("bob fell in lava", ["1"], 3)]
+
+    [req] = session.requests
+    assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + EPISODES_SYSTEM_PROMPT
+    assert req["json"]["grammar"] == episodes_grammar(["bob"])
+    assert f"bob: {'x' * MAX_LINE}...\nMiko (bot): lol\nSpeakers: bob" in req["json"]["prompt"]
+
+
+def test_parse_episodes_drops_what_is_malformed():
+    text = '{"episodes": [{"episode": "a", "people": ["Miko"]}, {"episode": 3, "people": ["bob"]}, "a", {"episode": "b"}]}'
+    assert parse_episodes(text, {"bob": "2"}) == []
+    assert parse_episodes('{"facts": []}', {"bob": "2"}) == []
+
+
+def test_describe():
+    session = FakeSession(generation(" bob is a nurse. bob likes dogs. bob is al"))
+    messages = [Message("2", "bob", "woof"), Message("2", "bob", "night shift again")]
+
+    assert client(session).describe(messages, ["bob is a nurse"], "bob is quiet.") == "bob is a nurse. bob likes dogs."
+
+    [req] = session.requests
+    assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + IMPRESSION_SYSTEM_PROMPT
+    assert (req["json"]["grammar"], req["json"]["max_length"]) == (LINE_GRAMMAR, IMPRESSION_MAX_LENGTH)
+    assert req["json"]["prompt"] == (
+        BOS_TOKEN + "Person: bob\nFacts:\n- bob is a nurse\nDescribed before: bob is quiet.\n"
+        "Latest messages:\nwoof\nnight shift again" + EOS_TOKEN
+    )
+    client(session).describe(messages, [], None)
+    assert "Facts:\n- none yet\nLatest messages:" in session.requests[1]["json"]["prompt"]
+
+
+@pytest.mark.parametrize(
+    "text, want",
+    [("One. Two.", "One. Two."), ("One. Two. Three is long.", "One. Two."), ("v1.5 is out! ok", "v1.5 is out!"),
+     ("no end", ""), ("", "")],
+)
+def test_whole_sentences(text, want):
+    assert whole_sentences(text, 12) == want
+
+
+# --- web searches ---
+
+from grammory.kobold import WEB_MAX_LENGTH
+from grammory.prompts import MAX_WEB_TEXT, WEB_SYSTEM_PROMPT
+
+
+def test_sum_up_search():
+    session = FakeSession(generation("Axolotls live 10 to 15 years. They ar"))
+
+    assert client(session).sum_up_search("axolotl\nage", "a  b\n" + "x" * 3000) == "Axolotls live 10 to 15 years."
+
+    [req] = session.requests
+    assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + WEB_SYSTEM_PROMPT
+    assert (req["json"]["grammar"], req["json"]["max_length"]) == (LINE_GRAMMAR, WEB_MAX_LENGTH)
+    assert req["json"]["prompt"] == (
+        BOS_TOKEN + "Searched for: axolotl age\nText: a b " + "x" * (MAX_WEB_TEXT - 4) + EOS_TOKEN
+    )
+    for nothing in ("NOTHING", " NOTHING.", "Nothing"):
+        assert client(FakeSession(generation(nothing))).sum_up_search("q", "r") == ""
+
+
+def test_extract_knowledge_drops_what_only_the_bot_said():
+    fact = '{"fact": "%s", "said_by": "bob", "about": "the group", "importance": 2}'
+    answer = '{"facts": [%s, %s]}' % (fact % "The stronghold is at 1000, 2000", fact % "The base is at 5, 5")
+    messages = [
+        Message("2", "bob", "where's the stronghold? base is at 5, 5"),
+        Message("9", "Miko", "1000, 2000"),
+    ]
+
+    found = client(FakeSession(generation(answer))).extract_knowledge(messages, ["2"])
+
+    assert [f.fact for f in found] == ["The base is at 5, 5"]
+
+
+@pytest.mark.parametrize("answer, want", [
+    ("Old: where the base is | News: where base is", Decision("UPDATE", 0, "The base moved to the mesa")),
+    ("Old: what the base is like | News: where the base is", Decision("ADD")),
+])
+def test_a_missed_change_is_asked_about(monkeypatch, answer, want):
+    kobold = client(FakeSession())
+    answers, prompts = iter(["ADD", answer]), []
+    monkeypatch.setattr(kobold, "generate", lambda system, prompt, *rest: prompts.append(prompt) or next(answers))
+    stored = ["The base is in the plains", "Movie night is every Friday"]
+
+    assert kobold.reconcile_knowledge("The base moved to the mesa", stored) == want
+
+    # only about the fact it's related to
+    assert prompts[1:] == ["Old note: The base is in the plains\nNews: The base moved to the mesa"]

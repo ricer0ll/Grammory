@@ -3,6 +3,11 @@ from collections.abc import Callable, Iterable
 
 import chromadb
 
+from .dataclasses import DEFAULT_IMPORTANCE
+
+# How long a fact of each importance lasts unrecalled, next to an ordinary one
+_STAYING_POWER = {1: 0.5, 2: 1.0, 3: 2.0}
+
 
 class FactStore:
     """What the person memories and the knowledge base do alike with their Chroma collection."""
@@ -17,12 +22,21 @@ class FactStore:
         self.collection.delete(ids=[fact_id])
 
     def delete_idle(self, before: int) -> int:
-        """Forget every fact, whoever it's about, last recalled before this epoch time. A new fact
-        counts as recalled when it's added. Returns how many were deleted."""
-        ids = self.collection.get(where={"last_recalled_at": {"$lt": before}}, include=[])["ids"]
+        """Forget every ordinary fact, whoever it's about, last recalled before this epoch time.
+        Trivia goes in half that time, and what matters a lot in twice. A new fact counts as recalled
+        when it's added. Returns how many were deleted."""
+        found = self.collection.get(include=["metadatas"])
+        ids = [
+            id for id, metadata in zip(found["ids"], found["metadatas"])
+            if self._staleness(as_int(metadata.get("last_recalled_at")), importance_of(metadata)) > self.now() - before
+        ]
         if ids:
             self.collection.delete(ids=ids)
         return len(ids)
+
+    def _staleness(self, last_recalled_at: int, importance: int) -> float:
+        """How long ago a fact was recalled, counted slower the more it matters."""
+        return (self.now() - last_recalled_at) / _STAYING_POWER[importance]
 
     def mark_recalled(self, fact_ids: Iterable[str]) -> None:
         """Record that facts were used, e.g. put in a prompt. Unknown IDs are ignored."""
@@ -35,13 +49,16 @@ class FactStore:
             self.collection.update(ids=found, metadatas=[{"last_recalled_at": now} for _ in found])
 
     def _drop_least_recalled(self, facts: list, max_facts: int) -> int:
-        """Delete all but max_facts of facts, the least recently recalled first (the oldest first
-        among equals). Returns how many were deleted."""
+        """Delete all but max_facts of facts, the least recently recalled first, where what matters
+        a lot goes later and trivia sooner (the oldest first among equals). Returns how many were
+        deleted."""
         if max_facts < 0:
             raise ValueError("max_facts can't be negative")
         if len(facts) <= max_facts:
             return 0
-        keep_last = sorted(facts, key=lambda f: (f.last_recalled_at, f.created_at, f.id))
+        keep_last = sorted(facts, key=lambda f: (
+            -self._staleness(f.last_recalled_at, f.importance), f.importance, f.created_at, f.id,
+        ))
         drop = [f.id for f in keep_last[: len(facts) - max_facts]]
         self.collection.delete(ids=drop)
         return len(drop)
@@ -72,3 +89,16 @@ def _normalize(text: str) -> str:
 def as_int(value) -> int:
     # facts stored before the metadata were epoch ints have a str timestamp: treat them as old
     return value if isinstance(value, int) else 0
+
+
+# Chroma metadata values are plain scalars here, so lists of user_ids are kept as one string
+def join_ids(user_ids: list[str]) -> str:
+    return "\n".join(user_ids)
+
+
+def split_ids(joined: str) -> list[str]:
+    return [user_id for user_id in joined.split("\n") if user_id]
+
+
+def importance_of(metadata: dict) -> int:
+    return metadata.get("importance", DEFAULT_IMPORTANCE)

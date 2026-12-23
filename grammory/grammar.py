@@ -1,15 +1,20 @@
 import json
 
-# GBNF for {"facts": [string, ...]}. Generated once by koboldcpp's /api/extra/json_to_grammar from
-# this JSON schema and kept as a constant, so extraction doesn't have to ask kobold for it every run:
-#   {"type": "object", "properties": {"facts": {"type": "array", "items": {"type": "string"}}},
-#    "required": ["facts"]}
-FACTS_GRAMMAR = r'''char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
-facts ::= "[" space (string ("," space string)*)? space "]"
-facts-kv ::= "\"facts\"" space ":" space facts
-root ::= "{" space facts-kv space "}"
-space ::= | " " | "\n"{1,2} [ \t]{0,20}
-string ::= "\"" char* "\""'''
+_CHAR = r"""char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})"""
+_IMPORTANCE = r"""importance ::= "\"importance\"" space ":" space ("1" | "2" | "3") space"""
+_ROOT = r'''root ::= "{" space "\"facts\"" space ":" space "[" space (fact ("," space fact)*)? "]" space "}"'''
+_SPACE = r"""space ::= | " " | "\n"{1,2} [ \t]{0,20}"""
+_STRING = r"""string ::= "\"" char* "\"" space"""
+
+# GBNF for {"facts": [{"fact": string, "importance": 1-3}, ...]}
+FACTS_GRAMMAR = "\n".join([
+    _CHAR,
+    r"""fact ::= "{" space "\"fact\"" space ":" space string "," space importance "}" space""",
+    _IMPORTANCE,
+    _ROOT,
+    _SPACE,
+    _STRING,
+])
 
 
 def reconcile_grammar(existing_count: int) -> str:
@@ -25,18 +30,54 @@ def reconcile_grammar(existing_count: int) -> str:
     ])
 
 
-def knowledge_grammar(speakers: list[str]) -> str:
-    """GBNF for {"facts": [{"fact": string, "said_by": speaker}, ...]}. Only the given speakers can
+# What an old fact and a new one are about
+TOPICS_GRAMMAR = r"""root ::= "Old: " topic " | News: " topic
+topic ::= [^|\n]+"""
+
+
+# What a fact that isn't about one person is about
+GROUP = "the group"
+
+
+def knowledge_grammar(speakers: list[str], people: list[str] = ()) -> str:
+    """GBNF for {"facts": [{"fact": string, "said_by": speaker, "about": person or GROUP, "importance": 1-3}, ...]}. Only the given speakers can
     be named, so nothing the assistant said can be passed off as someone's statement."""
+    return "\n".join([
+        r"""about ::= "\"about\"" space ":" space (speaker | other) space""",
+        _CHAR,
+        r"""fact ::= "{" space "\"fact\"" space ":" space string "," space said-by "," space about "," space importance "}" space""",
+        _IMPORTANCE,
+        _speaker_rule([GROUP, *people], "other"),
+        _ROOT,
+        r"""said-by ::= "\"said_by\"" space ":" space speaker space""",
+        _SPACE,
+        _speaker_rule(speakers),
+        _STRING,
+    ])
+
+
+# At most two episodes per conversation, so small talk isn't padded out into events
+def episodes_grammar(speakers: list[str]) -> str:
+    """GBNF for {"episodes": [{"episode": string, "people": [speaker, ...], "importance": 1-3}, ...]}"""
+    return "\n".join([
+        _CHAR,
+        r'''episode ::= "{" space "\"episode\"" space ":" space string "," space people "," space importance "}" space''',
+        _IMPORTANCE,
+        r'''people ::= "\"people\"" space ":" space "[" space speaker space ("," space speaker space)* "]" space''',
+        r'''root ::= "{" space "\"episodes\"" space ":" space "[" space (episode ("," space episode)?)? "]" space "}"''',
+        _SPACE,
+        _speaker_rule(speakers),
+        _STRING,
+    ])
+
+
+# Free text on one line, without the brackets a chat prompt may use for its own notes
+LINE_GRAMMAR = r"root ::= [^\n\[\]]+"
+
+
+def _speaker_rule(speakers: list[str], rule: str = "speaker") -> str:
     # each speaker as a JSON string, escaped again for a GBNF literal
     names = " | ".join(
         '"' + json.dumps(name, ensure_ascii=False).replace("\\", "\\\\").replace('"', '\\"') + '"' for name in speakers
     )
-    return "\n".join([
-        r'''char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})''',
-        r'''fact ::= "{" space "\"fact\"" space ":" space string "," space "\"said_by\"" space ":" space speaker space "}" space''',
-        r'''root ::= "{" space "\"facts\"" space ":" space "[" space (fact ("," space fact)*)? "]" space "}"''',
-        r'''space ::= | " " | "\n"{1,2} [ \t]{0,20}''',
-        f"speaker ::= {names}",
-        r'''string ::= "\"" char* "\"" space''',
-    ])
+    return f"{rule} ::= {names}"

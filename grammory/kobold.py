@@ -8,16 +8,27 @@ from datetime import date
 import requests
 from pydantic import ValidationError
 
-from .dataclasses import Decision, Message, Statement
-from .grammar import FACTS_GRAMMAR, knowledge_grammar, reconcile_grammar
+from .dataclasses import DEFAULT_IMPORTANCE, MAX_IMPORTANCE, MIN_IMPORTANCE, Decision, Episode, Fact, Message, Statement
+from .grammar import TOPICS_GRAMMAR, FACTS_GRAMMAR, GROUP, LINE_GRAMMAR, episodes_grammar, knowledge_grammar, reconcile_grammar
 from .models import TextCompletionRequest, TextCompletionResponse
+from .grounding import only_from_bot
+from .matching import check_target, related, same_topic, sounds_like_a_change
 from .prompts import (
+    EPISODES_SYSTEM_PROMPT,
     EXTRACT_FACTS_SYSTEM_PROMPT,
     EXTRACT_KNOWLEDGE_SYSTEM_PROMPT,
+    TOPICS_SYSTEM_PROMPT,
+    build_topics_prompt,
+    IMPRESSION_SYSTEM_PROMPT,
+    NOTHING,
     RECONCILE_KNOWLEDGE_SYSTEM_PROMPT,
     RECONCILE_SYSTEM_PROMPT,
+    WEB_SYSTEM_PROMPT,
+    build_episodes_prompt,
     build_extract_prompt,
+    build_impression_prompt,
     build_knowledge_prompt,
+    build_web_prompt,
     build_reconcile_prompt,
     speaker_labels,
 )
@@ -31,6 +42,12 @@ SYSTEM_BOS_TOKEN = "{{[SYSTEM]}}"
 DEFAULT_TIMEOUT = 120.0
 # A decision is a word and maybe one short sentence
 RECONCILE_MAX_LENGTH = 120
+IMPRESSION_MAX_LENGTH = 160
+# Characters of an impression that are kept, cut at the end of a sentence
+MAX_IMPRESSION = 400
+WEB_MAX_LENGTH = 120
+# The same for what came out of a web search
+MAX_WEB = 300
 
 
 class KoboldError(Exception):
@@ -38,9 +55,14 @@ class KoboldError(Exception):
     the batch later."""
 
 
+# Stored facts asked about, one call each, when a new fact sounds like a change
+MAX_TOPIC_CHECKS = 2
+TOPICS_MAX_LENGTH = 60
+
+
 class KoboldInterface(ABC):
     @abstractmethod
-    def extract_facts(self, messages: list[Message], user_id: str) -> list[str]:
+    def extract_facts(self, messages: list[Message], user_id: str) -> list[Fact]:
         """Extract facts about the user with user_id from a conversation. The other messages are
         context only. Returns [] when there's nothing to learn."""
 
@@ -50,14 +72,32 @@ class KoboldInterface(ABC):
         or delete one of them, or nothing. Decision.index points into existing."""
 
     @abstractmethod
-    def extract_knowledge(self, messages: list[Message], user_ids: list[str]) -> list[Statement]:
-        """Extract facts that aren't about one person from a conversation: only ones stated by the
-        people in user_ids, the other messages being context. Returns [] when there's nothing to
-        learn."""
+    def extract_knowledge(
+        self, messages: list[Message], user_ids: list[str], people: dict[str, str] | None = None
+    ) -> list[Statement]:
+        """Extract facts from a conversation that aren't about who states them: general ones, and
+        ones about somebody else, which can be the speakers and anyone in people (the names used for
+        them in the conversation, to their user_ids). Only ones stated by the people in user_ids, the
+        other messages being context. Returns [] when there's nothing to learn."""
 
     @abstractmethod
     def reconcile_knowledge(self, fact: str, existing: list[str]) -> Decision:
         """reconcile, for facts that aren't about one person."""
+
+    @abstractmethod
+    def extract_episodes(self, messages: list[Message], user_ids: list[str]) -> list[Episode]:
+        """Sum up what happened in a conversation that's worth remembering. user_ids are the people in
+        it, and everyone else is a bot. Returns [] when nothing did."""
+
+    @abstractmethod
+    def describe(self, messages: list[Message], facts: list[str], previous: str | None) -> str:
+        """Describe who the person who sent messages is, in 2-3 sentences, from what they said, the
+        facts known about them and the previous description. Empty if the model gave none."""
+
+    @abstractmethod
+    def sum_up_search(self, query: str, results: str) -> str:
+        """What a web search found out that's still worth knowing in weeks, in 1-2 sentences. Empty
+        if that's nothing."""
 
 
 class KoboldClient(KoboldInterface):
@@ -73,7 +113,7 @@ class KoboldClient(KoboldInterface):
         self.session = session or requests.Session()
         self.today = today
 
-    def extract_facts(self, messages: list[Message], user_id: str) -> list[str]:
+    def extract_facts(self, messages: list[Message], user_id: str) -> list[Fact]:
         if not any(message.user_id == user_id for message in messages):
             raise ValueError(f"user {user_id!r} has no messages in the conversation")
 
@@ -81,15 +121,20 @@ class KoboldClient(KoboldInterface):
         text = self.generate(EXTRACT_FACTS_SYSTEM_PROMPT, prompt, FACTS_GRAMMAR)
         return parse_facts(text)
 
-    def extract_knowledge(self, messages: list[Message], user_ids: list[str]) -> list[Statement]:
+    def extract_knowledge(
+        self, messages: list[Message], user_ids: list[str], people: dict[str, str] | None = None
+    ) -> list[Statement]:
         labels = speaker_labels(messages)
         speakers = {labels[user_id]: user_id for user_id in user_ids if user_id in labels}
         if not speakers:
             return []
 
-        prompt = build_knowledge_prompt(messages, list(speakers), self._conversation_date(messages))
-        text = self.generate(EXTRACT_KNOWLEDGE_SYSTEM_PROMPT, prompt, knowledge_grammar(list(speakers)))
-        return parse_statements(text, speakers)
+        # a speaker's own label wins over someone else's name
+        others = {name: user_id for name, user_id in (people or {}).items() if name not in labels.values()}
+        prompt = build_knowledge_prompt(messages, list(speakers), self._conversation_date(messages), list(others))
+        grammar = knowledge_grammar(list(speakers), list(others))
+        text = self.generate(EXTRACT_KNOWLEDGE_SYSTEM_PROMPT, prompt, grammar)
+        return _stated_by_people(parse_statements(text, speakers, others), messages, set(speakers.values()), labels)
 
     def reconcile(self, fact: str, existing: list[str]) -> Decision:
         return self._decide(RECONCILE_SYSTEM_PROMPT, fact, existing)
@@ -97,12 +142,44 @@ class KoboldClient(KoboldInterface):
     def reconcile_knowledge(self, fact: str, existing: list[str]) -> Decision:
         return self._decide(RECONCILE_KNOWLEDGE_SYSTEM_PROMPT, fact, existing)
 
+    def extract_episodes(self, messages: list[Message], user_ids: list[str]) -> list[Episode]:
+        labels = speaker_labels(messages)
+        speakers = {labels[user_id]: user_id for user_id in user_ids if user_id in labels}
+        if not speakers:
+            return []
+
+        prompt = build_episodes_prompt(messages, list(speakers), self._conversation_date(messages))
+        text = self.generate(EPISODES_SYSTEM_PROMPT, prompt, episodes_grammar(list(speakers)))
+        return parse_episodes(text, speakers)
+
+    def describe(self, messages: list[Message], facts: list[str], previous: str | None) -> str:
+        prompt = build_impression_prompt(messages, facts, previous)
+        text = self.generate(IMPRESSION_SYSTEM_PROMPT, prompt, LINE_GRAMMAR, IMPRESSION_MAX_LENGTH)
+        return whole_sentences(text, MAX_IMPRESSION)
+
+    def sum_up_search(self, query: str, results: str) -> str:
+        text = self.generate(WEB_SYSTEM_PROMPT, build_web_prompt(query, results), LINE_GRAMMAR, WEB_MAX_LENGTH)
+        if text.strip().rstrip(".").upper() == NOTHING:
+            return ""
+        return whole_sentences(text, MAX_WEB)
+
     def _decide(self, system: str, fact: str, existing: list[str]) -> Decision:
         if not existing:
             return Decision("ADD")
         prompt = build_reconcile_prompt(fact, existing)
         text = self.generate(system, prompt, reconcile_grammar(len(existing)), RECONCILE_MAX_LENGTH)
-        return parse_decision(text, len(existing))
+        return self._checked(parse_decision(text, len(existing)), fact, existing)
+
+    def _checked(self, decision: Decision, fact: str, existing: list[str]) -> Decision:
+        decision = check_target(decision, fact, existing)
+        if decision.action != "ADD" or not sounds_like_a_change(fact):
+            return decision
+        # the model tends to miss that something changed, but can tell what each fact is about
+        for index in related(fact, existing)[:MAX_TOPIC_CHECKS]:
+            prompt = build_topics_prompt(fact, existing[index])
+            if same_topic(self.generate(TOPICS_SYSTEM_PROMPT, prompt, TOPICS_GRAMMAR, TOPICS_MAX_LENGTH)):
+                return Decision("UPDATE", index, fact)
+        return decision
 
     def generate(self, system: str, prompt: str, grammar: str, max_length: int | None = None) -> str:
         """One GBNF-constrained text completion. Raises KoboldError if it fails."""
@@ -140,14 +217,45 @@ class KoboldClient(KoboldInterface):
         return self.today()
 
 
-def parse_facts(text: str) -> list[str]:
-    """Read {"facts": [...]} from the model."""
-    return [fact.strip() for fact in _facts_list(text) if isinstance(fact, str) and fact.strip()]
+def _stated_by_people(
+    statements: list[Statement], messages: list[Message], speakers: set[str], labels: dict[str, str]
+) -> list[Statement]:
+    """The statements without those that only a bot, anyone not in speakers, can have made"""
+    people = [m.content for m in messages if m.user_id in speakers]
+    bots = [m.content for m in messages if m.user_id not in speakers]
+    kept = []
+    for statement in statements:
+        if only_from_bot(statement.fact, people, bots, labels.values()):
+            log.info("dropped a fact only a bot stated: %r", statement.fact)
+        else:
+            kept.append(statement)
+    return kept
 
 
-def parse_statements(text: str, speakers: dict[str, str]) -> list[Statement]:
-    """Read {"facts": [{"fact": ..., "said_by": ...}, ...]} from the model. speakers maps the names
-    it can use to user_ids."""
+def parse_facts(text: str) -> list[Fact]:
+    """Read {"facts": [{"fact": ..., "importance": ...}, ...]} from the model."""
+    facts = []
+    for item in _facts_list(text):
+        fact = item.get("fact") if isinstance(item, dict) else None
+        if not isinstance(fact, str):
+            log.warning("kobold gave a malformed fact: %r", item)
+        elif fact.strip():
+            facts.append(Fact(fact.strip(), _importance(item)))
+    return facts
+
+
+def _importance(item: dict) -> int:
+    value = item.get("importance")
+    return value if value in range(MIN_IMPORTANCE, MAX_IMPORTANCE + 1) else DEFAULT_IMPORTANCE
+
+
+def parse_statements(
+    text: str, speakers: dict[str, str], others: dict[str, str] | None = None
+) -> list[Statement]:
+    """Read {"facts": [{"fact": ..., "said_by": ..., "about": ..., "importance": ...}, ...]} from the
+    model. speakers maps the names it can use to user_ids, and others those of people who didn't
+    speak."""
+    people = {**(others or {}), **speakers}
     statements = []
     for item in _facts_list(text):
         fact = item.get("fact") if isinstance(item, dict) else None
@@ -155,12 +263,34 @@ def parse_statements(text: str, speakers: dict[str, str]) -> list[Statement]:
         if not isinstance(fact, str) or speaker is None:
             log.warning("kobold gave a malformed statement: %r", item)
         elif fact.strip():
-            statements.append(Statement(fact.strip(), speaker))
+            statements.append(Statement(fact.strip(), speaker, _importance(item), people.get(item.get("about"))))
     return statements
 
 
-def _facts_list(text: str) -> list:
-    """The "facts" list in the model's output. The grammar makes this valid JSON unless the output
+def parse_episodes(text: str, speakers: dict[str, str]) -> list[Episode]:
+    """Read {"episodes": [{"episode": ..., "people": [...], "importance": ...}, ...]} from the model.
+    speakers maps the names it can use to user_ids."""
+    episodes = []
+    for item in _facts_list(text, "episodes"):
+        episode = item.get("episode") if isinstance(item, dict) else None
+        names = item.get("people") if isinstance(item, dict) else None
+        people = [speakers[n] for n in dict.fromkeys(names) if n in speakers] if isinstance(names, list) else []
+        if not isinstance(episode, str) or not people:
+            log.warning("kobold gave a malformed episode: %r", item)
+        elif episode.strip():
+            episodes.append(Episode(episode.strip(), people, _importance(item)))
+    return episodes
+
+
+def whole_sentences(text: str, limit: int) -> str:
+    """text cut to at most limit characters after the end of a sentence. Empty if not even one
+    sentence fits."""
+    ends = [m.end() for m in re.finditer(r"[.!?](?=\s|$)", text.strip()) if m.end() <= limit]
+    return text.strip()[: ends[-1]] if ends else ""
+
+
+def _facts_list(text: str, key: str = "facts") -> list:
+    """The list under key in the model's output. The grammar makes this valid JSON unless the output
     was cut short, which a retry won't fix, so malformed output is logged and gives no facts."""
     try:
         data = json.loads(text)
@@ -168,9 +298,9 @@ def _facts_list(text: str) -> list:
         log.warning("couldn't parse facts from kobold output: %r", text[:200])
         return []
 
-    facts = data.get("facts") if isinstance(data, dict) else None
+    facts = data.get(key) if isinstance(data, dict) else None
     if not isinstance(facts, list):
-        log.warning("kobold output has no facts list: %r", text[:200])
+        log.warning("kobold output has no %s list: %r", key, text[:200])
         return []
     return facts
 

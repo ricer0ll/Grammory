@@ -1,30 +1,38 @@
-from grammory import Decision, KoboldInterface, Message, Statement
+from grammory import Decision, Episode, Fact, KoboldInterface, Message, Statement
 
 
 class FakeKobold(KoboldInterface):
-    """Returns canned facts per user and scripted reconcile decisions, and records every call."""
+    """Returns canned facts per user (a str is one of ordinary importance) and scripted reconcile decisions, and records every call."""
 
     def __init__(
         self,
-        facts: dict[str, list[str]] | None = None,
+        facts: dict[str, list[str | Fact]] | None = None,
         decisions: list[Decision] | None = None,
         error: Exception | None = None,
         reconcile_error: Exception | None = None,
         statements: list[Statement] | None = None,
+        episodes: list[Episode] | None = None,
+        description: str = "",
+        note: str = "",
     ):
         self.facts = facts or {}
         self.decisions = list(decisions or [])
         self.error = error
         self.reconcile_error = reconcile_error
         self.statements = statements or []
+        self.episodes = episodes or []
+        self.description = description
+        self.note = note
+        self.searches: list[tuple[str, str]] = []
+        self.described: list[tuple[list[Message], list[str], str | None]] = []
         self.calls: list[tuple[list[Message], str | list[str]]] = []
         self.reconcile_calls: list[tuple[str, list[str]]] = []
 
-    def extract_facts(self, messages: list[Message], user_id: str) -> list[str]:
+    def extract_facts(self, messages: list[Message], user_id: str) -> list[Fact]:
         self.calls.append((list(messages), user_id))
         if self.error:
             raise self.error
-        return list(self.facts.get(user_id, []))
+        return [f if isinstance(f, Fact) else Fact(f) for f in self.facts.get(user_id, [])]
 
     def reconcile(self, fact: str, existing: list[str]) -> Decision:
         self.reconcile_calls.append((fact, list(existing)))
@@ -32,11 +40,32 @@ class FakeKobold(KoboldInterface):
             raise self.reconcile_error
         return self.decisions.pop(0) if self.decisions else Decision("ADD")
 
-    def extract_knowledge(self, messages: list[Message], user_ids: list[str]) -> list[Statement]:
+    def extract_knowledge(
+        self, messages: list[Message], user_ids: list[str], people: dict[str, str] | None = None
+    ) -> list[Statement]:
         self.calls.append((list(messages), user_ids))
+        self.people = people
         if self.error:
             raise self.error
         return list(self.statements)
 
     def reconcile_knowledge(self, fact: str, existing: list[str]) -> Decision:
         return self.reconcile(fact, existing)
+
+    def extract_episodes(self, messages: list[Message], user_ids: list[str]) -> list[Episode]:
+        self.calls.append((list(messages), user_ids))
+        if self.error:
+            raise self.error
+        return list(self.episodes)
+
+    def describe(self, messages: list[Message], facts: list[str], previous: str | None) -> str:
+        self.described.append((list(messages), facts, previous))
+        if self.error:
+            raise self.error
+        return self.description
+
+    def sum_up_search(self, query: str, results: str) -> str:
+        self.searches.append((query, results))
+        if self.error:
+            raise self.error
+        return self.note

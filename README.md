@@ -51,7 +51,8 @@ print(search_result.results)
 ```
 
 - `sent_at` is optional. The date of the last message that has one resolves relative times like "yesterday", so a batch that runs after midnight still dates things correctly. Without it, today's date is used.
-- Long conversations are read in windows of `window_size` messages (default 40), with one LLM call per person who speaks in each window.
+- Long conversations are read in windows of `window_size` messages (default 40), with one LLM call per person who says something new in each window. Windows overlap by a few messages, and one that goes over several days shows the date of each.
+- Each fact is rated by how much it matters, from 1 (trivia) to 3 (matters a lot), in the same LLM call. `prune` and `delete_idle` drop trivia sooner and what matters later. Repeating a fact can raise its rating, never lower it, and counts as recalling it.
 - Output that was cut short or isn't valid is logged and gives no facts for that person, since a retry wouldn't fix it.
 - Each new fact is reconciled against the person's `reconcile_candidates` (default 5) most similar facts. A fact stored word for word already, or a person's first fact, skips the LLM call. Decisions are logged at INFO.
 
@@ -64,10 +65,23 @@ grammory.delete(memories[0].id)                   # KeyError if it doesn't exist
 grammory.delete_all("8f3a01")                     # forget a user; returns how many facts
 grammory.mark_recalled([m.id for m in search_result.results])  # facts you put in a prompt
 grammory.prune("8f3a01", 100)                     # keep the 100 most recently recalled facts
-grammory.delete_idle(before=int(time.time()) - 180 * 86400)  # forget facts unused for 180 days
+grammory.delete_idle(before=int(time.time()) - 180 * 86400)  # forget facts unused for 180 days (trivia 90, what matters 360)
 ```
 
-Each `Memory` carries `created_at`, `updated_at` and `last_recalled_at` as epoch seconds, plus the `source` it came from, so they can be filtered on with Chroma `where` clauses (e.g. to prune facts that haven't been recalled in months).
+Each `Memory` carries `created_at`, `updated_at` and `last_recalled_at` as epoch seconds, plus its `importance` and the `source` it came from, so they can be filtered on with Chroma `where` clauses (e.g. to prune facts that haven't been recalled in months).
+
+## Impressions
+
+An impression is 2-3 sentences on who a user is overall, kept apart from their facts:
+
+```python
+# messages: only theirs. One LLM call, given their stored facts and the previous impression too.
+grammory.update_impression([m for m in messages if m.user_id == "8f3a01"], "8f3a01")
+grammory.impression("8f3a01")        # a Memory, or None
+grammory.drop_impression("8f3a01")   # e.g. when they had a fact deleted, which it may repeat
+```
+
+`search`, `get_all` and `prune` leave impressions out. `delete_all`, `delete_idle` and `mark_recalled` cover them.
 
 ## Knowledge base
 
@@ -87,6 +101,32 @@ knowledge.forget_speaker("8f3a01")                   # forget what only this per
 ```
 
 Each `KnowledgeFact` lists who stated it as it now reads in `stated_by`: someone repeating a fact is added, and someone changing it replaces the others.
+
+### What people say about each other
+
+Given a `Grammory` as `memories`, the same LLM call also picks up news somebody tells about somebody else ("sam got a new job", said by alice). It's kept with that person's memories as hearsay, with who told it in `Memory.told_by`:
+
+```python
+knowledge = KnowledgeBase(collection, kobold, memories=grammory)
+# people: names used in the conversation for people who don't speak in it, to their user_ids
+knowledge.add(messages, user_ids=["8f3a01"], source="discord", people={"sam": "77c2"})
+```
+
+Hearsay never updates or deletes what the person said themselves, and becomes their own once they say it. `forget_speaker` also forgets the hearsay that person told.
+
+### Web searches
+
+`add_web(query, results, searched_on)` keeps a short, dated note of what a web search found, if it will still be useful in a few weeks. Notes have `kind` set to `"web"` and count as trivia. No fact is ever compared with one, so a search can't change what people said; searching for the same thing again replaces the note.
+
+### Episodes
+
+`add_episodes` writes down what happened in a conversation, if it's worth remembering, as at most two dated entries for every 100 messages: "On Sunday, December 20, 2026: ...". They're kept, searched, pruned and deleted with the facts, with `kind` set to `"episode"` and the people involved in `stated_by`.
+
+```python
+knowledge.add_episodes(messages, user_ids=["8f3a01"], source="discord")
+```
+
+Episodes are never reconciled, so add each conversation only once. `forget_speaker` deletes every episode the person is in.
 
 ## Checking the prompt against a real model
 

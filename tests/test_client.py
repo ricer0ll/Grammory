@@ -3,7 +3,7 @@ import uuid
 import chromadb
 import pytest
 
-from grammory import Decision, Grammory, KoboldError, MemoryChange, Message
+from grammory import Decision, Fact, Grammory, KoboldError, MemoryChange, Message
 from fakekobold import FakeKobold
 
 ALICE, BOB, MIKO = "1", "2", "9"
@@ -181,6 +181,18 @@ def test_noop_keeps_what_is_stored():
     assert stored(collection) == [(BOB, "bob plays guitar")]
 
 
+def test_repeating_a_fact_counts_as_recalling_it():
+    clock = Clock(1000)
+    grammory, _ = new_grammory(FakeKobold({BOB: ["bob plays guitar"]}), clock=clock)
+    seed(grammory, BOB, "bob plays guitar")
+    clock.t = 2000
+
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+
+    [memory] = grammory.get_all(BOB)
+    assert (memory.updated_at, memory.last_recalled_at) == (1000, 2000)
+
+
 def test_update_rewrites_the_fact_in_place():
     clock = Clock(1000)
     kobold = FakeKobold({BOB: ["bob moved to Ohio"]}, decisions=[Decision("UPDATE", 0, "bob lives in Ohio")])
@@ -196,7 +208,7 @@ def test_update_rewrites_the_fact_in_place():
     )
     [memory] = grammory.get_all(BOB)
     assert (memory.id, memory.memory) == (existing_id, "bob lives in Ohio")
-    assert (memory.created_at, memory.updated_at, memory.last_recalled_at) == (1000, 2000, 1000)
+    assert (memory.created_at, memory.updated_at, memory.last_recalled_at) == (1000, 2000, 2000)
     assert memory.source == "discord"
 
 
@@ -328,6 +340,51 @@ def test_prune_drops_the_least_recently_recalled():
         grammory.prune(BOB, -1)
 
 
+def test_importance_is_kept_and_only_goes_up():
+    kobold = FakeKobold({BOB: [Fact("bob is a nurse", 1)]})
+    grammory, collection = new_grammory(kobold)
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+    assert [m.importance for m in grammory.get_all(BOB)] == [1]
+
+    kobold.facts = {BOB: [Fact("bob is a nurse", 3)]}  # known already, but it matters more than it seemed
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+    assert [m.importance for m in grammory.get_all(BOB)] == [3]
+
+    kobold.facts = {BOB: [Fact("bob is a head nurse", 2)]}
+    kobold.decisions = [Decision("UPDATE", 0, "bob is a head nurse")]
+    grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
+    assert [(m.memory, m.importance) for m in grammory.get_all(BOB)] == [("bob is a head nurse", 3)]
+
+    collection.add(ids=["old"], documents=["stored before ratings"], metadatas=[{"user_id": ALICE}])
+    assert [m.importance for m in grammory.get_all(ALICE)] == [2]
+
+
+def test_what_matters_outlasts_trivia():
+    clock = Clock(0)
+    grammory, _ = new_grammory(FakeKobold(), clock=clock)
+    for text, importance in (("trivia", 1), ("ordinary", 2), ("matters", 3)):
+        grammory._insert(BOB, text, "", importance)
+    left = lambda: sorted(m.memory for m in grammory.get_all(BOB))
+
+    # with ordinary facts lasting 100, trivia lasts 50 and what matters 200
+    clock.t = 60
+    assert grammory.delete_idle(before=60 - 100) == 1
+    assert left() == ["matters", "ordinary"]
+    clock.t = 150
+    assert grammory.delete_idle(before=150 - 100) == 1
+    assert left() == ["matters"]
+    clock.t = 201
+    assert grammory.delete_idle(before=201 - 100) == 1
+
+    clock.t = 1000
+    grammory._insert(BOB, "matters", "", 3)
+    clock.t = 1060
+    grammory._insert(BOB, "trivia", "", 1)
+    clock.t = 1100
+    assert grammory.prune(BOB, 1) == 1
+    assert left() == ["matters"]  # recalled 100 ago but counted as 50, against trivia's 40 as 80
+
+
 def test_delete_idle():
     clock = Clock(100)
     grammory, _ = new_grammory(FakeKobold(), clock=clock)
@@ -363,3 +420,133 @@ def test_old_string_timestamps_read_as_zero():
 
     [memory] = grammory.get_all(BOB)
     assert (memory.created_at, memory.updated_at, memory.last_recalled_at, memory.source) == (0, 0, 0, "")
+
+
+# --- impressions ---
+
+BOBS = [Message(BOB, "bob", "woof")]
+
+
+def test_impression_is_apart_from_the_facts():
+    clock = Clock(10)
+    kobold = FakeKobold({BOB: ["bob is a nurse who likes dogs"]}, description="bob is a nurse who likes dogs.")
+    grammory, collection = new_grammory(kobold, clock=clock)
+    grammory._insert(BOB, "trivia", "", 1)
+    grammory._insert(BOB, "matters", "", 3)
+    seed(grammory, ALICE, "alice's")
+    assert grammory.impression(BOB) is None
+
+    made = grammory.update_impression(BOBS, BOB)
+
+    assert kobold.described == [(BOBS, ["matters", "trivia"], None)]
+    assert (made.memory, made.user_id, made.importance) == ("bob is a nurse who likes dogs.", BOB, 3)
+    assert grammory.impression(BOB) == made
+    assert len(grammory.get_all(BOB)) == 2
+    assert len(grammory.search("nurse dogs", filters={"user_id": BOB}, n_results=9).results) == 2
+    assert len(grammory.search("nurse dogs", n_results=9).results) == 3
+    assert grammory.prune(BOB, 0) == 2
+    # nor is a fact taken for a repeat of it
+    [change] = grammory.add_user_fact(BOBS, user_ids=[BOB])
+    assert change.action == "ADD"
+
+
+def test_impression_builds_on_the_last_one():
+    clock = Clock(10)
+    kobold = FakeKobold(description="bob is quiet.")
+    grammory, _ = new_grammory(kobold, clock=clock)
+    grammory.update_impression(BOBS, BOB)
+    clock.t = 20
+    kobold.description = "bob is loud."
+
+    made = grammory.update_impression(BOBS * 100, BOB)
+
+    assert kobold.described[1][2] == "bob is quiet."
+    assert len(kobold.described[1][0]) == 60
+    assert (made.memory, made.created_at, made.updated_at) == ("bob is loud.", 10, 20)
+
+    kobold.description = ""  # nothing usable: the last one stays
+    assert grammory.update_impression(BOBS, BOB) == made
+    assert grammory.update_impression([], BOB) is None
+
+
+def test_forgetting_an_impression():
+    grammory, collection = new_grammory(FakeKobold(description="bob is quiet."))
+    seed(grammory, BOB, "a")
+    grammory.update_impression(BOBS, BOB)
+    grammory.drop_impression(BOB)
+    grammory.drop_impression(BOB)
+    assert grammory.impression(BOB) is None
+
+    grammory.update_impression(BOBS, BOB)
+    assert grammory.delete_all(BOB) == 2
+    assert collection.count() == 0
+
+
+# --- hearsay ---
+
+CARL = "3"
+
+
+def hear(grammory, text, told_by=ALICE, decision=None):
+    grammory.kobold_client.decisions = [decision] if decision else []
+    return grammory.add_hearsay(BOB, Fact(text), told_by, source="discord")
+
+
+def say(grammory, text, decision=None):
+    grammory.kobold_client.facts = {BOB: [text]}
+    grammory.kobold_client.decisions = [decision] if decision else []
+    [change] = grammory.add_user_fact(BOBS, user_ids=[BOB])
+    return change
+
+
+def known(grammory):
+    return [(m.memory, m.told_by) for m in grammory.get_all(BOB)]
+
+
+@pytest.mark.parametrize("decision", [Decision("UPDATE", 0, "bob lives in Texas"), Decision("DELETE", 0)])
+def test_hearsay_never_changes_what_the_person_said(decision):
+    grammory, _ = new_grammory(FakeKobold())
+    say(grammory, "bob lives in Ohio")
+
+    assert hear(grammory, "bob lives in Ohio").action == "NOOP"
+    assert known(grammory) == [("bob lives in Ohio", [])]
+    assert hear(grammory, "bob moved to Texas", decision=decision).action == "ADD"
+    assert known(grammory) == [("bob lives in Ohio", []), ("bob moved to Texas", [ALICE])]
+
+
+def test_hearsay_changes_other_hearsay():
+    grammory, _ = new_grammory(FakeKobold())
+    hear(grammory, "bob is moving")
+    hear(grammory, "bob is moving", told_by=CARL)
+    assert known(grammory) == [("bob is moving", [ALICE, CARL])]
+
+    hear(grammory, "bob moved", told_by=CARL, decision=Decision("UPDATE", 0, "bob moved to Texas"))
+    assert known(grammory) == [("bob moved to Texas", [CARL])]
+    assert hear(grammory, "bob didn't move", decision=Decision("DELETE", 0)).action == "DELETE"
+    assert known(grammory) == []
+
+
+def test_saying_it_themselves_makes_it_their_own():
+    grammory, _ = new_grammory(FakeKobold())
+    hear(grammory, "bob got a job")
+    assert say(grammory, "bob got a job").action == "NOOP"
+    assert known(grammory) == [("bob got a job", [])]
+
+    hear(grammory, "bob has a dog", decision=Decision("ADD"))
+    say(grammory, "bob has two dogs", Decision("UPDATE", 0, "bob has two dogs"))
+    assert ("bob has two dogs", []) in known(grammory)
+
+
+def test_forget_teller():
+    grammory, _ = new_grammory(FakeKobold(description="bob is bob."))
+    say(grammory, "bob lives in Ohio")
+    hear(grammory, "bob got a job", decision=Decision("ADD"))
+    hear(grammory, "bob has a dog", decision=Decision("ADD"))
+    hear(grammory, "bob has a dog", told_by=CARL)
+
+    # impressions leave hearsay out, so they don't have to be forgotten with it
+    grammory.update_impression(BOBS, BOB)
+    assert grammory.kobold_client.described[0][1] == ["bob lives in Ohio"]
+
+    assert grammory.forget_teller(ALICE) == 1
+    assert known(grammory) == [("bob lives in Ohio", []), ("bob has a dog", [CARL])]
