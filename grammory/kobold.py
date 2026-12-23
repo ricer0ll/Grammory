@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from .dataclasses import DEFAULT_IMPORTANCE, MAX_IMPORTANCE, MIN_IMPORTANCE, Decision, Episode, Fact, Message, Statement
 from .grammar import FACTS_GRAMMAR, GROUP, LINE_GRAMMAR, episodes_grammar, knowledge_grammar, reconcile_grammar
 from .models import TextCompletionRequest, TextCompletionResponse
+from .grounding import only_from_bot
 from .prompts import (
     EPISODES_SYSTEM_PROMPT,
     EXTRACT_FACTS_SYSTEM_PROMPT,
@@ -125,7 +126,7 @@ class KoboldClient(KoboldInterface):
         prompt = build_knowledge_prompt(messages, list(speakers), self._conversation_date(messages), list(others))
         grammar = knowledge_grammar(list(speakers), list(others))
         text = self.generate(EXTRACT_KNOWLEDGE_SYSTEM_PROMPT, prompt, grammar)
-        return parse_statements(text, speakers, others)
+        return _stated_by_people(parse_statements(text, speakers, others), messages, set(speakers.values()), labels)
 
     def reconcile(self, fact: str, existing: list[str]) -> Decision:
         return self._decide(RECONCILE_SYSTEM_PROMPT, fact, existing)
@@ -195,6 +196,21 @@ class KoboldClient(KoboldInterface):
             if message.sent_at is not None:
                 return message.sent_at.date()
         return self.today()
+
+
+def _stated_by_people(
+    statements: list[Statement], messages: list[Message], speakers: set[str], labels: dict[str, str]
+) -> list[Statement]:
+    """The statements without those that only a bot, anyone not in speakers, can have made"""
+    people = [m.content for m in messages if m.user_id in speakers]
+    bots = [m.content for m in messages if m.user_id not in speakers]
+    kept = []
+    for statement in statements:
+        if only_from_bot(statement.fact, people, bots, labels.values()):
+            log.info("dropped a fact only a bot stated: %r", statement.fact)
+        else:
+            kept.append(statement)
+    return kept
 
 
 def parse_facts(text: str) -> list[Fact]:

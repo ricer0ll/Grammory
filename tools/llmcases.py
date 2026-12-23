@@ -484,6 +484,16 @@ CASES = [
         _empty,
     ),
     knowledge(
+        "knowledge/corrects-the-bot",
+        [
+            _msg(B, "bob", "miko where's the stronghold"),
+            _msg(MIKO, "Miko", "it's at 1000, 2000, under the village"),
+            _msg(A, "alice", "no the stronghold is at -640, 880"),
+        ],
+        _mentions("stronghold", "-640", none_of=("1000", "village")),
+        said_by=A,
+    ),
+    knowledge(
         "knowledge/jokes-guesses-questions",
         [
             _msg(A, "alice", "if I ran the server everyone would start with elytra"),

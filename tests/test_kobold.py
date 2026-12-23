@@ -327,3 +327,16 @@ def test_sum_up_search():
     )
     for nothing in ("NOTHING", " NOTHING.", "Nothing"):
         assert client(FakeSession(generation(nothing))).sum_up_search("q", "r") == ""
+
+
+def test_extract_knowledge_drops_what_only_the_bot_said():
+    fact = '{"fact": "%s", "said_by": "bob", "about": "the group", "importance": 2}'
+    answer = '{"facts": [%s, %s]}' % (fact % "The stronghold is at 1000, 2000", fact % "The base is at 5, 5")
+    messages = [
+        Message("2", "bob", "where's the stronghold? base is at 5, 5"),
+        Message("9", "Miko", "1000, 2000"),
+    ]
+
+    found = client(FakeSession(generation(answer))).extract_knowledge(messages, ["2"])
+
+    assert [f.fact for f in found] == ["The base is at 5, 5"]
