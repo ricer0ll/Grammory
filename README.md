@@ -124,6 +124,8 @@ Hearsay never updates or deletes what the person said themselves, and becomes th
 
 ```python
 knowledge.add_episodes(messages, user_ids=["8f3a01"], source="discord")
+# days (first, last) is optional; search(..., episodes=False) leaves episodes out
+knowledge.search_episodes("lava", days=(date(2026, 12, 19), date(2026, 12, 20)))
 ```
 
 Episodes are never reconciled, so add each conversation only once. `forget_speaker` deletes every episode the person is in.

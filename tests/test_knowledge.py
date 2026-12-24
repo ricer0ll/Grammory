@@ -1,4 +1,5 @@
 import uuid
+from dataclasses import replace
 from datetime import date, datetime
 
 import chromadb
@@ -185,6 +186,25 @@ def test_episodes_are_dated_and_kept_with_the_facts():
 
     [undated] = base.add_episodes(CHAT, [ALICE, BOB])
     assert undated.fact == "bob fell in lava"
+
+
+def test_search_episodes_by_day():
+    kobold = FakeKobold()
+    base = new_base(kobold)
+    for day, text, people in ((18, "bob fell in lava", [BOB]), (19, "alice won", [ALICE]), (20, "they fought", [ALICE, BOB])):
+        kobold.episodes = [Episode(text, people)]
+        base.add_episodes([replace(m, sent_at=datetime(2026, 12, day, 12)) for m in CHAT], [ALICE, BOB])
+    kobold.episodes = [Episode("nobody knows when", [BOB])]
+    base.add_episodes([replace(m, sent_at=None) for m in CHAT], [ALICE, BOB])
+    learn(base, "Movie night is every Friday")
+    found = lambda **by: sorted(e.fact.split(": ")[-1] for e in base.search_episodes("what happened", 10, **by))
+
+    assert found() == ["alice won", "bob fell in lava", "nobody knows when", "they fought"]
+    assert found(days=(date(2026, 12, 18), date(2026, 12, 19))) == ["alice won", "bob fell in lava"]
+    assert found(days=(date(2026, 12, 21), date(2026, 12, 21))) == []
+    [closest] = base.search_episodes("On Friday, December 18, 2026: bob fell in lava", 1)
+    assert closest.fact == "On Friday, December 18, 2026: bob fell in lava"
+    assert [k.fact for k in base.search("lava", 10, episodes=False)] == ["Movie night is every Friday"]
 
 
 def test_learning_never_changes_an_episode():

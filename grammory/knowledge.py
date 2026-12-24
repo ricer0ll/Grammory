@@ -8,7 +8,7 @@ import chromadb
 
 from .client import DEFAULT_RECONCILE_CANDIDATES, Grammory
 from .dataclasses import Decision, Episode, Fact, KnowledgeChange, KnowledgeFact, Message, Statement
-from .prompts import format_date
+from .dates import format_date, starting_date
 from .kobold import KoboldInterface
 from .store import FactStore, as_int, find_exact, importance_of, join_ids, new_times, replaced, split_ids
 from .windows import DEFAULT_WINDOW_SIZE, windows
@@ -207,12 +207,28 @@ class KnowledgeBase(FactStore):
                 self._set_stated_by(target.id, [*target.stated_by, statement.stated_by])
         return change
 
-    def search(self, query: str, n_results: int = 3) -> list[KnowledgeFact]:
-        """The facts, episodes and web notes closest to query, closest first."""
-        return self._search(query, n_results, None)
+    def search(self, query: str, n_results: int = 3, episodes: bool = True) -> list[KnowledgeFact]:
+        """The facts, web notes and, unless episodes is False, episodes closest to query, closest first."""
+        return self._search(query, n_results, None if episodes else {"kind": {"$ne": "episode"}})
 
-    def _search(self, query: str, n_results: int, where: dict | None) -> list[KnowledgeFact]:
-        result = self.collection.query(query_texts=[query], where=where, n_results=n_results)
+    def search_episodes(
+        self, query: str, n_results: int = 3, days: tuple[date, date] | None = None
+    ) -> list[KnowledgeFact]:
+        """The episodes closest to query, closest first: from the first to the last of days, if given."""
+        stored = self.collection.get(where={"kind": "episode"}, include=["documents"])
+        ids = []
+        for id, text in zip(stored["ids"], stored["documents"]):
+            if days is not None:
+                day = starting_date(text)
+                if day is None or not days[0] <= day <= days[1]:
+                    continue
+            ids.append(id)
+        return self._search(query, min(n_results, len(ids)), None, ids) if ids else []
+
+    def _search(
+        self, query: str, n_results: int, where: dict | None, ids: list[str] | None = None
+    ) -> list[KnowledgeFact]:
+        result = self.collection.query(query_texts=[query], ids=ids, where=where, n_results=n_results)
         return [
             _knowledge(id, document, metadata, distance)
             for id, document, metadata, distance in zip(
