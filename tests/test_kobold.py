@@ -292,7 +292,7 @@ def test_describe():
     assert req["json"]["memory"] == SYSTEM_BOS_TOKEN + IMPRESSION_SYSTEM_PROMPT
     assert (req["json"]["grammar"], req["json"]["max_length"]) == (LINE_GRAMMAR, IMPRESSION_MAX_LENGTH)
     assert req["json"]["prompt"] == (
-        BOS_TOKEN + "Person: bob\nFacts:\n- bob is a nurse\nDescribed before: bob is quiet.\n"
+        BOS_TOKEN + "Today is Sunday, December 20, 2026.\nPerson: bob\nFacts:\n- bob is a nurse\nDescribed before: bob is quiet.\n"
         "Latest messages:\nwoof\nnight shift again" + EOS_TOKEN
     )
     client(session).describe(messages, [], None)

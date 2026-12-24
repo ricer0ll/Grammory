@@ -9,7 +9,7 @@ import json
 import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from grammory import Decision, Fact, KoboldClient, Message, Statement, View
@@ -44,11 +44,15 @@ def _key(system: str, prompt: str, grammar: str) -> str:
     return h.hexdigest()
 
 
+# Prompts with today's date in them have to be the same when they're replayed
+TODAY = date(2025, 6, 10)
+
+
 class Recorder(KoboldClient):
     """Passes calls through to a live kobold and keeps what it answered."""
 
     def __init__(self, url: str):
-        super().__init__(url=url)
+        super().__init__(url=url, today=lambda: TODAY)
         self._lock = threading.Lock()
         self.current_case = ""
         self.recordings: list[Recording] = []
@@ -64,7 +68,7 @@ class Replayer(KoboldClient):
     """Answers calls from recordings, never from the network."""
 
     def __init__(self, recordings: list[Recording]):
-        super().__init__(url="http://replay.invalid")
+        super().__init__(url="http://replay.invalid", today=lambda: TODAY)
         self.responses = {r.key(): r.response for r in recordings}
 
     def generate(self, system: str, prompt: str, grammar: str, max_length: int | None = None) -> str:
@@ -622,6 +626,13 @@ CASES = [
         [],
         None,
         _mentions("bob", none_of=("nurse", "student", "years old", "lives in")),
+    ),
+    impression(
+        "impression/past-plans-are-past",
+        [_msg(B, "bob", "lol"), _msg(B, "bob", "my feet hurt so bad"), _msg(B, "bob", "ok who took my pickaxe")],
+        ["bob starts a new job at a bakery on Monday, March 17, 2025"],
+        "bob is about to start a new job at a bakery.",
+        _mentions("bob", "bakery", none_of=("about to", "will start", "starting", "soon", "upcoming", "looking forward")),
     ),
 
     knowledge(

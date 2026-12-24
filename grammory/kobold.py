@@ -223,7 +223,7 @@ class KoboldClient(KoboldInterface):
     def describe(
         self, messages: list[Message], facts: list[str], previous: str | None, opinions: list[str] = ()
     ) -> str:
-        prompt = build_impression_prompt(messages, facts, previous, opinions)
+        prompt = build_impression_prompt(messages, facts, previous, self.today(), opinions)
         text = self.generate(IMPRESSION_SYSTEM_PROMPT, prompt, LINE_GRAMMAR, IMPRESSION_MAX_LENGTH)
         return whole_sentences(text, MAX_IMPRESSION)
 

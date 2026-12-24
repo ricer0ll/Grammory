@@ -408,16 +408,18 @@ Rules:
 - If you're given what the bot thinks of them, let it color the description, but keep it apart from the facts: say it's what the bot thinks.
 - Take what they're like from how they write. Don't make anything up, and don't describe single messages.
 - Keep what still holds from the earlier description. People don't change overnight.
+- Compare the dates in the facts and the earlier description with today's. A plan whose day has passed isn't coming up any more: don't say they're about to do it.
 - Use the person's name, and don't use quotation marks.
 
 Example:
 
+Today is Friday, March 14, 2025.
 Person: dana
 Facts:
 - dana is a nurse
 - dana has a cat called Pickle
-- dana is learning to weld
-Described before: dana is a nurse with a cat, and works at a bakery. They keep to themselves.
+- dana starts a welding class on Monday, February 3, 2025
+Described before: dana is a nurse with a cat, works at a bakery and is about to start a welding class. They keep to themselves.
 Latest messages:
 lol absolutely not
 i will weld that gate shut myself
@@ -428,13 +430,15 @@ Describe the person you are given, in the same way."""
 
 
 def build_impression_prompt(
-    messages: list[Message], facts: list[str], previous: str | None, opinions: list[str] = ()
+    messages: list[Message], facts: list[str], previous: str | None, today: date, opinions: list[str] = ()
 ) -> str:
+    """today is when the description is written, however old the messages are"""
     said = "\n".join(_shortened(m).content for m in messages)
     known = "\n".join(f"- {fact}" for fact in facts) or "- none yet"
     before = f"Described before: {previous}\n" if previous else ""
     thought = "What the bot thinks of them:\n" + "\n".join(f"- {o}" for o in opinions) + "\n" if opinions else ""
-    return f"Person: {messages[-1].name}\nFacts:\n{known}\n{thought}{before}Latest messages:\n{said}"
+    who = f"Today is {format_date(today)}.\nPerson: {messages[-1].name}"
+    return f"{who}\nFacts:\n{known}\n{thought}{before}Latest messages:\n{said}"
 
 
 # The answer when a search found nothing worth keeping
