@@ -18,3 +18,5 @@ class Memory:
     # user_ids of who told it, if it's hearsay. Empty when the person said it themselves.
     told_by: list[str] = field(default_factory=list)
     distance: float | None = None  # only set on search results
+    # On how many later days it came up again
+    repeats: int = 0

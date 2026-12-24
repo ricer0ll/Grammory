@@ -129,8 +129,7 @@ class Grammory(FactStore):
         if decision.action == "DELETE":
             self.collection.delete(ids=[target.id])
             return MemoryChange(user_id, "DELETE", fact, memory_id=target.id, old=target.memory)
-        # hearing it again keeps it in mind, as recalling it does
-        self.mark_recalled([target.id])
+        self._heard_again(target.id)
         # someone's own word is worth more than any hearsay of it
         tellers = list(dict.fromkeys([*target.told_by, told_by])) if told_by and target.told_by else []
         if importance != target.importance or tellers != target.told_by:
@@ -157,7 +156,7 @@ class Grammory(FactStore):
         self, memory_id: str, text: str, source: str | None, importance: int | None = None, told_by: str = ""
     ) -> None:
         now = int(self.now())
-        metadata: dict = {"updated_at": now, "last_recalled_at": now, "told_by": told_by}
+        metadata: dict = {"updated_at": now, "last_recalled_at": now, "last_heard_at": now, "told_by": told_by}
         if source:
             metadata["source"] = source
         if importance:
@@ -282,4 +281,5 @@ def _memory(id: str, document: str, metadata: dict, distance: float | None = Non
         importance=importance_of(metadata),
         told_by=split_ids(metadata.get("told_by", "")),
         distance=distance,
+        repeats=as_int(metadata.get("repeats")),
     )

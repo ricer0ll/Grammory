@@ -190,7 +190,7 @@ class KnowledgeBase(FactStore):
             # it now reads the way this person put it, so it's theirs alone
             now = int(self.now())
             metadata = {
-                "updated_at": now, "last_recalled_at": now, "importance": importance,
+                "updated_at": now, "last_recalled_at": now, "last_heard_at": now, "importance": importance,
                 "stated_by": join_ids([statement.stated_by]),
             }
             if source:
@@ -200,8 +200,7 @@ class KnowledgeBase(FactStore):
             change.old = target.fact
             self.collection.delete(ids=[target.id])
         else:
-            # hearing it again keeps it in mind, as recalling it does
-            self.mark_recalled([target.id])
+            self._heard_again(target.id)
             if importance != target.importance:
                 self.collection.update(ids=[target.id], metadatas=[{"importance": importance}])
             if statement.stated_by not in target.stated_by:
@@ -265,4 +264,5 @@ def _knowledge(id: str, document: str, metadata: dict, distance: float | None = 
         kind=metadata.get("kind", "fact"),
         stated_by=split_ids(metadata.get("stated_by", "")),
         distance=distance,
+        repeats=as_int(metadata.get("repeats")),
     )

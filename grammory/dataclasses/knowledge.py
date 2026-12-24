@@ -45,6 +45,8 @@ class KnowledgeFact:
     importance: int = DEFAULT_IMPORTANCE
     kind: Kind = "fact"
     distance: float | None = None  # only set on search results
+    # On how many later days it came up again
+    repeats: int = 0
 
 
 @dataclass

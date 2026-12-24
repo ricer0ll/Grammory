@@ -52,7 +52,7 @@ print(search_result.results)
 
 - `sent_at` is optional. The date of the last message that has one resolves relative times like "yesterday", so a batch that runs after midnight still dates things correctly. Without it, today's date is used.
 - Long conversations are read in windows of `window_size` messages (default 40), with one LLM call per person who says something new in each window. Windows overlap by a few messages, and one that goes over several days shows the date of each.
-- Each fact is rated by how much it matters, from 1 (trivia) to 3 (matters a lot), in the same LLM call. `prune` and `delete_idle` drop trivia sooner and what matters later. Repeating a fact can raise its rating, never lower it, and counts as recalling it.
+- Each fact is rated by how much it matters, from 1 (trivia) to 3 (matters a lot), in the same LLM call. `prune` and `delete_idle` drop trivia sooner and what matters later. Repeating a fact can raise its rating, never lower it, and counts as recalling it. Repeating it on another day also adds to its `repeats`, which make it last longer: up to twice as long after 4.
 - Output that was cut short or isn't valid is logged and gives no facts for that person, since a retry wouldn't fix it.
 - Each new fact is reconciled against the person's `reconcile_candidates` (default 5) most similar facts. A fact stored word for word already, or a person's first fact, skips the LLM call. Decisions are logged at INFO.
 

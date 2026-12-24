@@ -193,6 +193,24 @@ def test_repeating_a_fact_counts_as_recalling_it():
     assert (memory.updated_at, memory.last_recalled_at) == (1000, 2000)
 
 
+def test_a_fact_heard_on_other_days_lasts_longer():
+    day = 24 * 60 * 60
+    clock = Clock(0)
+    grammory, _ = new_grammory(FakeKobold(), clock=clock)
+    seed(grammory, BOB, "once")
+    repeats = []
+    for clock.t in (0, 60, day, day + 60, 2 * day):  # only another day counts
+        say(grammory, "bob plays guitar", Decision("ADD"))
+        repeats.append([m.repeats for m in grammory.get_all(BOB) if m.memory != "once"])
+    assert repeats == [[0], [0], [1], [1], [2]]
+
+    [once] = [m.id for m in grammory.get_all(BOB) if m.memory == "once"]
+    grammory.mark_recalled([once])
+    clock.t += 120
+    assert grammory.delete_idle(before=clock.t - 100) == 1
+    assert [m.memory for m in grammory.get_all(BOB)] == ["bob plays guitar"]  # lasts 150
+
+
 def test_update_rewrites_the_fact_in_place():
     clock = Clock(1000)
     kobold = FakeKobold({BOB: ["bob moved to Ohio"]}, decisions=[Decision("UPDATE", 0, "bob lives in Ohio")])
