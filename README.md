@@ -128,6 +128,26 @@ knowledge.add_episodes(messages, user_ids=["8f3a01"], source="discord")
 
 Episodes are never reconciled, so add each conversation only once. `forget_speaker` deletes every episode the person is in.
 
+## Opinions
+
+`OpinionBase` keeps what a bot thinks: of people, of what they say, and its own tastes. Give it a collection of its own.
+
+```python
+from grammory import OpinionBase
+
+opinions = OpinionBase(client.create_collection(name="opinions"), KoboldClient("http://127.0.0.1:5001"))
+# name is what the bot goes by in messages, feelings how it feels about people. Per window of
+# 40 messages, one LLM call to go over what it thinks of the people there and one to form new opinions,
+# then up to 2 for each that's close to a stored one.
+opinions.form(messages, ["8f3a01"], "Miko", "You're blunt and sarcastic.", {"8f3a01": "You like alice."})
+opinions.search("who's smart", about="8f3a01")   # about="" for anything that isn't a person
+opinions.forget_person("8f3a01")
+```
+
+Opinions are never compared with facts, so they can't change what people said. Each is worded as the bot's ("Miko doesn't buy that alice is the best builder on the planet"). The bot only changes its mind when a conversation shows it was wrong, or a new opinion gives a reason the old one didn't have. Everyday talk and passing thoughts leave none.
+
+Give `update_impression` a person's opinions to let them color the impression.
+
 ## Checking the prompt against a real model
 
 Unit tests use fakes. To see what a real model makes of the extraction prompt, run the cases in `tools/llmcases.py` against a live KoboldCpp:

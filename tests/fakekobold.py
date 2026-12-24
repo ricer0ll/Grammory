@@ -1,4 +1,4 @@
-from grammory import Decision, Episode, Fact, KoboldInterface, Message, Statement
+from grammory import Decision, Episode, Fact, KoboldInterface, Message, Statement, View
 
 
 class FakeKobold(KoboldInterface):
@@ -14,6 +14,7 @@ class FakeKobold(KoboldInterface):
         episodes: list[Episode] | None = None,
         description: str = "",
         note: str = "",
+        views: list[View] | None = None,
     ):
         self.facts = facts or {}
         self.decisions = list(decisions or [])
@@ -23,6 +24,11 @@ class FakeKobold(KoboldInterface):
         self.episodes = episodes or []
         self.description = description
         self.note = note
+        self.views = views or []
+        self.formed: list[tuple] = []
+        self.rethought: list[list[str]] = []
+        self.change: Decision | None = None
+        self.opinions: list[str] = []
         self.searches: list[tuple[str, str]] = []
         self.described: list[tuple[list[Message], list[str], str | None]] = []
         self.calls: list[tuple[list[Message], str | list[str]]] = []
@@ -58,7 +64,23 @@ class FakeKobold(KoboldInterface):
             raise self.error
         return list(self.episodes)
 
-    def describe(self, messages: list[Message], facts: list[str], previous: str | None) -> str:
+    def form_opinions(self, messages, user_ids, name, persona, feelings) -> list[View]:
+        self.formed.append((list(messages), user_ids, name, persona, feelings))
+        if self.error:
+            raise self.error
+        return list(self.views)
+
+    def rethink(self, messages, opinions, name) -> Decision:
+        self.rethought.append(list(opinions))
+        return self.change or Decision("NOOP")
+
+    def reconcile_opinion(self, opinion: str, existing: list[str]) -> Decision:
+        return self.reconcile(opinion, existing)
+
+    def describe(
+        self, messages: list[Message], facts: list[str], previous: str | None, opinions: list[str] = ()
+    ) -> str:
+        self.opinions = list(opinions)
         self.described.append((list(messages), facts, previous))
         if self.error:
             raise self.error

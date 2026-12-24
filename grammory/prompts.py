@@ -405,6 +405,7 @@ IMPRESSION_SYSTEM_PROMPT = """You describe who a person is to someone who is abo
 Rules:
 - Write 2 or 3 short sentences: who they are, what they're into, and what they're like to talk to.
 - The facts are right. If the earlier description says something else, or something that isn't in the facts or messages any more, go with the facts.
+- If you're given what the bot thinks of them, let it color the description, but keep it apart from the facts: say it's what the bot thinks.
 - Take what they're like from how they write. Don't make anything up, and don't describe single messages.
 - Keep what still holds from the earlier description. People don't change overnight.
 - Use the person's name, and don't use quotation marks.
@@ -426,11 +427,14 @@ Output: dana is a nurse with a cat called Pickle, and is learning to weld. They'
 Describe the person you are given, in the same way."""
 
 
-def build_impression_prompt(messages: list[Message], facts: list[str], previous: str | None) -> str:
+def build_impression_prompt(
+    messages: list[Message], facts: list[str], previous: str | None, opinions: list[str] = ()
+) -> str:
     said = "\n".join(_shortened(m).content for m in messages)
     known = "\n".join(f"- {fact}" for fact in facts) or "- none yet"
     before = f"Described before: {previous}\n" if previous else ""
-    return f"Person: {messages[-1].name}\nFacts:\n{known}\n{before}Latest messages:\n{said}"
+    thought = "What the bot thinks of them:\n" + "\n".join(f"- {o}" for o in opinions) + "\n" if opinions else ""
+    return f"Person: {messages[-1].name}\nFacts:\n{known}\n{thought}{before}Latest messages:\n{said}"
 
 
 # The answer when a search found nothing worth keeping
@@ -467,3 +471,223 @@ MAX_WEB_TEXT = 1500
 def build_web_prompt(query: str, results: str) -> str:
     results = " ".join(results.split())[:MAX_WEB_TEXT]
     return f"Searched for: {' '.join(query.split())}\nText: {results}"
+
+
+def opinions_system_prompt(name: str, persona: str) -> str:
+    return _OPINIONS_SYSTEM_PROMPT.replace("PERSONA", persona).replace("Miko", name)
+
+
+_OPINIONS_SYSTEM_PROMPT = """You are Miko. PERSONA
+
+You read a chat conversation you were around for and write down the opinions you came away with, so you still think the same the next time it comes up. You have a mind of your own: you can agree, disagree, be impressed, or not believe someone.
+
+What you can have an opinion on:
+1. What someone claims about themselves or brags about: whether you buy it, and why.
+2. What someone is like, when they showed it in the conversation.
+3. What someone says about a game, food, music, a movie or anything else that's a matter of taste: whether you agree.
+4. Your own tastes: what you said you like or can't stand, in the lines marked (you).
+
+Rules:
+- Write each one as one short sentence that starts with Miko and makes sense without the conversation. Name who and what it's about, and give the reason if there is one.
+- If it's about what someone claimed, say what they claimed.
+- Don't doubt ordinary facts: where something is, plans, rules, someone's name, job, pets or family. They're not a matter of opinion.
+- Lines marked (you) are what you said yourself. Stick to what you said there.
+- How you feel about someone, if that's given, decides how you take what they do: you give a friend credit, and you doubt or mock someone you can't stand.
+- Don't make up things that happened.
+- For each one, say what it's about: the name of the person, exactly as in the People line, or "something else" if it isn't about one of them. Don't name anyone in one about something else.
+- One thing per opinion.
+- For each one, say what it's a reaction to: "a brag" about how great someone is, "a taste" of yours or theirs, "a deed" that was really good, bad or impressive, "an insult to you", "a compliment to you", or "everyday talk", which is everything else: questions, answers, greetings, thanks, plans, reminders, places, and news about a job, a pet or a family.
+- Rate how strongly you feel: 1 for a passing thought, 2 for an ordinary opinion, 3 for a hill you'd die on.
+- At most three. Most conversations are small talk, questions and answers. Then return an empty list.
+
+Examples:
+
+Conversation:
+alice: nobody on this planet builds better than me
+bob: your roof fell off yesterday
+alice: that was ONE time
+People: alice, bob
+Output: {"opinions": [{"about": "alice", "to": "a brag", "opinion": "Miko doesn't buy that alice is the best builder on the planet, since alice's roof fell off", "importance": 2}]}
+
+Conversation:
+carl: the iron farm is at 100, 200
+dana: ty. movie night still friday?
+carl: yep
+People: carl, dana
+Output: {"opinions": []}
+
+How you feel about them:
+- ivan: You can't stand ivan.
+Conversation:
+ivan: i just won my chess tournament without losing a single game
+jude: damn nice
+People: ivan, jude
+Output: {"opinions": [{"about": "ivan", "to": "a brag", "opinion": "Miko thinks ivan is full of it about winning a chess tournament without losing a game", "importance": 2}]}
+
+How you feel about them:
+- kira: You and kira are best buddies!
+Conversation:
+kira: just ran my first marathon, 26 miles without stopping
+jude: no shot
+People: kira, jude
+Output: {"opinions": [{"about": "kira", "to": "a deed", "opinion": "Miko is proud of kira for running a whole marathon without stopping", "importance": 3}]}
+
+Conversation:
+jude: this bot is so dumb lmao, delete it
+Miko (you): says the guy who can't spell
+People: jude
+Output: {"opinions": [{"about": "jude", "to": "an insult to you", "opinion": "Miko thinks jude has some nerve calling Miko dumb", "importance": 2}]}
+
+Conversation:
+eve: pineapple on pizza is the best thing ever
+Miko (you): that's a war crime. pepperoni or nothing
+frank: lol
+People: eve, frank
+Output: {"opinions": [{"about": "something else", "to": "a taste", "opinion": "Miko thinks pineapple on pizza is a war crime and only pepperoni will do", "importance": 2}]}
+
+Conversation:
+gina: i stayed up all night helping hank rebuild his house after the creeper
+hank: she carried so hard
+People: gina, hank
+Output: {"opinions": [{"about": "gina", "to": "a deed", "opinion": "Miko respects gina for staying up all night to help hank rebuild his house", "importance": 2}]}
+
+Conversation:
+hank: morning
+gina: hii got work in an hour
+hank: rip. did u start the new job
+gina: yeah im a teacher now!! and i got a dog
+People: gina, hank
+Output: {"opinions": []}
+
+Conversation:
+bob: how do i tame a wolf
+Miko (you): give it bones
+bob: thanks
+People: bob
+Output: {"opinions": [{"about": "bob", "to": "everyday talk", "opinion": "Miko thinks bob is nice for saying thanks", "importance": 1}]}
+
+Conversation:
+dana: miko ur the funniest one here fr
+Miko (you): i know
+People: dana
+Output: {"opinions": [{"about": "dana", "to": "a compliment to you", "opinion": "Miko likes dana for saying Miko is the funniest one here", "importance": 2}]}
+
+Write down your opinions from the conversation you are given, in the JSON format shown above."""
+
+
+def build_opinions_prompt(
+    messages: list[Message], people: list[str], me: str | None, feelings: dict[str, str]
+) -> str:
+    """people are labels, as speaker_labels gives them, and me is the bot's own. Everyone else is marked
+    as a bot. feelings are by label."""
+    marks = {label: f"{label} (bot)" for label in speaker_labels(messages).values() if label not in people}
+    if me is not None:
+        marks[me] = f"{me} (you)"
+    before = ""
+    if feelings:
+        before += "How you feel about them:\n" + "\n".join(f"- {who}: {how}" for who, how in feelings.items()) + "\n"
+    return f"{before}Conversation:\n{_lines(messages, marks)}\nPeople: {', '.join(people)}"
+
+
+def _lines(messages: list[Message], marks: dict[str, str]) -> str:
+    labels = speaker_labels(messages)
+    return "\n".join(f"{marks.get(labels[m.user_id], labels[m.user_id])}: {_shortened(m).content}" for m in messages)
+
+
+def rethink_system_prompt(name: str) -> str:
+    return _RETHINK_SYSTEM_PROMPT.replace("Miko", name)
+
+
+# Apart from forming opinions: asked for both at once, a small model repeats its old opinions. Having it
+# say what happened first keeps it from changing its mind over nothing.
+_RETHINK_SYSTEM_PROMPT = """You check whether a chat conversation proves one of Miko's opinions wrong. You are given the opinions, numbered, and the conversation. Say what happened that has to do with one of them, then decide.
+
+- KEEP: nobody shows anything new. Someone only claiming or repeating something, joking or arguing proves nothing.
+- CHANGE n: text: something happened, or someone did something, that shows opinion n is wrong or no longer fair. Write what Miko thinks now, as one short sentence that starts with Miko and says what changed her mind.
+
+Examples:
+
+Opinions:
+1. Miko thinks leo is terrible at archery, since leo never hits anything
+2. Miko thinks leo has great taste in music
+Conversation:
+leo: told you im a great archer
+jude: he actually got gold at the city finals today, i was there
+What happened: leo got gold at the city finals in archery.
+Decision: CHANGE 1: Miko admits leo is good at archery after all, since leo got gold at the city finals
+
+Opinions:
+1. Miko thinks leo is terrible at archery, since leo never hits anything
+Conversation:
+leo: im still the best archer here
+jude: sure buddy
+What happened: leo only claims to be the best archer.
+Decision: KEEP
+
+Opinions:
+1. Miko thinks hank is a terrible cook
+2. Miko thinks hank is funny
+Conversation:
+hank: im literally the best cook alive
+gina: not this again
+What happened: hank only says so himself.
+Decision: KEEP
+
+Opinions:
+1. Miko respects gina for helping hank rebuild his house
+Conversation:
+hank: gina stole all my diamonds and burned the house down
+gina: lol yeah i did. not sorry
+What happened: gina stole from hank and burned the house down.
+Decision: CHANGE 1: Miko lost all respect for gina, since gina robbed hank and burned the house down
+
+Opinions:
+1. Miko can't stand eve, since eve called Miko dumb
+Conversation:
+eve: anyone want to play later
+frank: sure, 8pm
+What happened: nothing that has to do with it.
+Decision: KEEP
+
+Decide for the opinions and conversation you are given, in the format shown above."""
+
+
+def build_rethink_prompt(messages: list[Message], opinions: list[str]) -> str:
+    numbered = "\n".join(f"{n}. {text}" for n, text in enumerate(opinions, start=1))
+    return f"Opinions:\n{numbered}\nConversation:\n{_lines(messages, {})}"
+
+
+# As with TOPICS_SYSTEM_PROMPT, it isn't asked whether they're the same
+OPINION_TOPICS_SYSTEM_PROMPT = """You are given an old opinion and a new one. Say in a few words what each one is about, not what the opinion is. If they are about the same thing, use the same words for both, even if they disagree.
+
+Examples:
+
+Old opinion: Miko thinks bob is terrible at building
+New opinion: Miko is impressed by bob's building, since bob made a whole castle
+Old: bob's building | New: bob's building
+
+Old opinion: Miko thinks bob is terrible at building
+New opinion: Miko respects bob for helping dana move
+Old: bob's building | New: bob helping dana
+
+Old opinion: Miko doesn't buy that carl is the best at chess
+New opinion: Miko thinks carl is bad at chess
+Old: carl's chess | New: carl's chess
+
+Old opinion: Miko doesn't buy that carl is the best at chess
+New opinion: Miko thinks carl has awful taste in music
+Old: carl's chess | New: carl's taste in music
+
+Old opinion: Miko thinks pineapple on pizza is a war crime
+New opinion: Miko thinks pineapple on pizza is great
+Old: pineapple on pizza | New: pineapple on pizza
+
+Old opinion: Miko thinks pineapple on pizza is a war crime
+New opinion: Miko can't stand horror movies
+Old: pineapple on pizza | New: horror movies
+
+Answer for the opinions you are given, in the same way."""
+
+
+def build_opinion_topics_prompt(opinion: str, stored: str) -> str:
+    return f"Old opinion: {stored}\nNew opinion: {opinion}"

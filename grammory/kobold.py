@@ -8,11 +8,16 @@ from datetime import date
 import requests
 from pydantic import ValidationError
 
-from .dataclasses import DEFAULT_IMPORTANCE, MAX_IMPORTANCE, MIN_IMPORTANCE, Decision, Episode, Fact, Message, Statement
-from .grammar import TOPICS_GRAMMAR, FACTS_GRAMMAR, GROUP, LINE_GRAMMAR, episodes_grammar, knowledge_grammar, reconcile_grammar
+from .dataclasses import (
+    DEFAULT_IMPORTANCE, MAX_IMPORTANCE, MIN_IMPORTANCE, Decision, Episode, Fact, Message, Statement, View,
+)
+from .grammar import (
+    EVERYDAY, FACTS_GRAMMAR, GROUP, LINE_GRAMMAR, TOPICS_GRAMMAR, episodes_grammar, knowledge_grammar, opinions_grammar,
+    OPINION_TOPICS_GRAMMAR, reconcile_grammar, rethink_grammar,
+)
 from .models import TextCompletionRequest, TextCompletionResponse
 from .grounding import only_from_bot
-from .matching import check_target, related, same_topic, sounds_like_a_change
+from .matching import check_target, new_reason, related, same_topic, sounds_like_a_change, without_made_up_reason
 from .prompts import (
     EPISODES_SYSTEM_PROMPT,
     EXTRACT_FACTS_SYSTEM_PROMPT,
@@ -21,6 +26,7 @@ from .prompts import (
     build_topics_prompt,
     IMPRESSION_SYSTEM_PROMPT,
     NOTHING,
+    OPINION_TOPICS_SYSTEM_PROMPT,
     RECONCILE_KNOWLEDGE_SYSTEM_PROMPT,
     RECONCILE_SYSTEM_PROMPT,
     WEB_SYSTEM_PROMPT,
@@ -28,8 +34,13 @@ from .prompts import (
     build_extract_prompt,
     build_impression_prompt,
     build_knowledge_prompt,
+    build_opinions_prompt,
+    build_opinion_topics_prompt,
     build_web_prompt,
     build_reconcile_prompt,
+    build_rethink_prompt,
+    opinions_system_prompt,
+    rethink_system_prompt,
     speaker_labels,
 )
 
@@ -46,6 +57,7 @@ IMPRESSION_MAX_LENGTH = 160
 # Characters of an impression that are kept, cut at the end of a sentence
 MAX_IMPRESSION = 400
 WEB_MAX_LENGTH = 120
+RETHINK_MAX_LENGTH = 160
 # The same for what came out of a web search
 MAX_WEB = 300
 
@@ -90,9 +102,30 @@ class KoboldInterface(ABC):
         it, and everyone else is a bot. Returns [] when nothing did."""
 
     @abstractmethod
-    def describe(self, messages: list[Message], facts: list[str], previous: str | None) -> str:
+    def describe(
+        self, messages: list[Message], facts: list[str], previous: str | None, opinions: list[str] = ()
+    ) -> str:
         """Describe who the person who sent messages is, in 2-3 sentences, from what they said, the
-        facts known about them and the previous description. Empty if the model gave none."""
+        facts known about them, the previous description and the bot's opinions of them. Empty if the
+        model gave none."""
+
+    @abstractmethod
+    def form_opinions(
+        self, messages: list[Message], user_ids: list[str], name: str, persona: str, feelings: dict[str, str]
+    ) -> list[View]:
+        """What the bot called name, who is as persona says, thinks of a conversation: of the people in
+        user_ids, or anything else that came up. feelings is how it feels about people, by user_id.
+        Returns [] when it has no opinion."""
+
+    @abstractmethod
+    def rethink(self, messages: list[Message], opinions: list[str], name: str) -> Decision:
+        """Which of the opinions of the bot called name a conversation shows to be wrong: an UPDATE of
+        that one, or a NOOP if it has no reason to change its mind."""
+
+    @abstractmethod
+    def reconcile_opinion(self, opinion: str, existing: list[str]) -> Decision:
+        """reconcile, for opinions of the bot: an ADD, UPDATE or NOOP. It only changes its mind for a
+        reason it didn't have yet."""
 
     @abstractmethod
     def sum_up_search(self, query: str, results: str) -> str:
@@ -152,8 +185,45 @@ class KoboldClient(KoboldInterface):
         text = self.generate(EPISODES_SYSTEM_PROMPT, prompt, episodes_grammar(list(speakers)))
         return parse_episodes(text, speakers)
 
-    def describe(self, messages: list[Message], facts: list[str], previous: str | None) -> str:
-        prompt = build_impression_prompt(messages, facts, previous)
+    def form_opinions(
+        self, messages: list[Message], user_ids: list[str], name: str, persona: str, feelings: dict[str, str]
+    ) -> list[View]:
+        labels = speaker_labels(messages)
+        people = {labels[user_id]: user_id for user_id in user_ids if user_id in labels}
+        if not people:
+            return []
+
+        me = next((labels[m.user_id] for m in messages if m.user_id not in user_ids and m.name == name), None)
+        felt = {label: feelings[user_id] for label, user_id in people.items() if user_id in feelings}
+        prompt = build_opinions_prompt(messages, list(people), me, felt)
+        text = self.generate(opinions_system_prompt(name, persona), prompt, opinions_grammar(list(people), name))
+        said = [m.content for m in messages]
+        views = parse_opinions(text, people)
+        for view in views:
+            view.text = without_made_up_reason(view.text, said, [name, *labels.values()])
+        return views
+
+    def rethink(self, messages: list[Message], opinions: list[str], name: str) -> Decision:
+        if not opinions:
+            return Decision("NOOP")
+        text = self.generate(
+            rethink_system_prompt(name), build_rethink_prompt(messages, opinions),
+            rethink_grammar(len(opinions), name), RETHINK_MAX_LENGTH,
+        )
+        return parse_rethink(text, len(opinions))
+
+    def reconcile_opinion(self, opinion: str, existing: list[str]) -> Decision:
+        for index, stored in enumerate(existing[:MAX_TOPIC_CHECKS]):
+            prompt = build_opinion_topics_prompt(opinion, stored)
+            answer = self.generate(OPINION_TOPICS_SYSTEM_PROMPT, prompt, OPINION_TOPICS_GRAMMAR, TOPICS_MAX_LENGTH)
+            if same_topic(answer):
+                return Decision("UPDATE", index, opinion) if new_reason(opinion, stored) else Decision("NOOP", index)
+        return Decision("ADD")
+
+    def describe(
+        self, messages: list[Message], facts: list[str], previous: str | None, opinions: list[str] = ()
+    ) -> str:
+        prompt = build_impression_prompt(messages, facts, previous, opinions)
         text = self.generate(IMPRESSION_SYSTEM_PROMPT, prompt, LINE_GRAMMAR, IMPRESSION_MAX_LENGTH)
         return whole_sentences(text, MAX_IMPRESSION)
 
@@ -280,6 +350,43 @@ def parse_episodes(text: str, speakers: dict[str, str]) -> list[Episode]:
         elif episode.strip():
             episodes.append(Episode(episode.strip(), people, _importance(item)))
     return episodes
+
+
+_RETHINK = re.compile(r"What happened: .+\nDecision: (?:KEEP|CHANGE (\d+): (.+))")
+
+
+def parse_rethink(text: str, existing_count: int) -> Decision:
+    """Read what the model answered to rethink. An answer that was cut short changes nothing."""
+    match = _RETHINK.fullmatch(text.strip())
+    if not match:
+        log.warning("couldn't parse rethink answer: %r", text[:200])
+    if not match or not match[1] or not 1 <= int(match[1]) <= existing_count:
+        return Decision("NOOP")
+    # the first sentence says it; more tends to ramble or be cut off
+    return Decision("UPDATE", int(match[1]) - 1, re.split(r"(?<=[.!?])\s", match[2].strip())[0])
+
+
+def parse_opinions(text: str, people: dict[str, str]) -> list[View]:
+    """Read {"opinions": [{"about": ..., "to": ..., "opinion": ..., "importance": ...}, ...]} from the
+    model, without the ones about everyday talk. people maps the names it can use to user_ids."""
+    views = []
+    for item in _facts_list(text, "opinions"):
+        opinion = item.get("opinion") if isinstance(item, dict) else None
+        if not isinstance(opinion, str) or not opinion.strip():
+            log.warning("kobold gave a malformed opinion: %r", item)
+            continue
+        if item.get("to") == EVERYDAY:
+            continue
+        about = people.get(item.get("about"))
+        if about is None:
+            # one that names someone is of them, so it's forgotten with them
+            about = next((id for label, id in people.items() if _names(opinion, label)), None)
+        views.append(View(opinion.strip(), _importance(item), about))
+    return views
+
+
+def _names(text: str, name: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text, re.IGNORECASE) is not None
 
 
 def whole_sentences(text: str, limit: int) -> str:
