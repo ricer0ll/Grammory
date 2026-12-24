@@ -183,9 +183,12 @@ class Grammory(FactStore):
         ]
         return sorted(memories, key=lambda m: (m.created_at, m.id))
 
-    def update_impression(self, messages: list[Message], user_id: str) -> Memory | None:
+    def update_impression(
+        self, messages: list[Message], user_id: str, opinions: list[str] = ()
+    ) -> Memory | None:
         """Describe who a user is overall, in 2-3 sentences, from their stored facts, their previous
-        impression and what they said lately. messages are only theirs, in order. One kobold call.
+        impression and what they said lately. messages are only theirs, in order, and opinions what
+        the bot thinks of them. One kobold call.
 
         There's one impression per user, apart from their facts: search, get_all and prune leave it
         out, while delete, delete_idle, delete_all and mark_recalled cover it. Returns None, and keeps
@@ -198,7 +201,8 @@ class Grammory(FactStore):
         facts = sorted(own, key=lambda m: (-m.importance, -m.updated_at))[:IMPRESSION_FACTS]
         previous = self.impression(user_id)
         text = self.kobold_client.describe(
-            messages[-IMPRESSION_MESSAGES:], [m.memory for m in facts], previous.memory if previous else None
+            messages[-IMPRESSION_MESSAGES:], [m.memory for m in facts], previous.memory if previous else None,
+            opinions,
         )
         if not text:
             log.warning("no impression of user=%s", user_id)

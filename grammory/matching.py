@@ -15,6 +15,8 @@ _CHANGE = re.compile(
     r"renamed|rescheduled|instead|sold|broke up|left|ended|died|destroyed|gone)\b",
     re.IGNORECASE,
 )
+_REASON = re.compile(r"\b(?:since|because|after|for|when)\b(.+)", re.IGNORECASE | re.DOTALL)
+_BECAUSE = re.compile(r"\b(?:since|because)\b(.+)", re.IGNORECASE | re.DOTALL)
 
 
 def sounds_like_a_change(fact: str) -> bool:
@@ -29,8 +31,22 @@ def related(fact: str, stored: list[str]) -> list[int]:
 
 def same_topic(answer: str) -> bool:
     """Whether an answer to TOPICS_SYSTEM_PROMPT gives one topic for both"""
-    match = re.fullmatch(r"Old: (.+) \| News: (.+)", answer.strip())
+    match = re.fullmatch(r"Old: (.+) \| News?: (.+)", answer.strip())
     return match is not None and _plain(match[1]) == _plain(match[2])
+
+
+def new_reason(opinion: str, stored: str) -> bool:
+    """Whether opinion gives a reason that stored doesn't mention"""
+    reason = _REASON.search(opinion)
+    return reason is not None and bool(_words(reason[1]) - _words(stored))
+
+
+def without_made_up_reason(opinion: str, said: list[str], names: list[str]) -> str:
+    """opinion, without its reason if that shares nothing with what was said but the names of people"""
+    reason = _BECAUSE.search(opinion)
+    if reason is None or (_words(reason[1]) - _words(" ".join(names))) & _words(" ".join(said)):
+        return opinion
+    return opinion[: reason.start()].rstrip(" ,")
 
 
 def _plain(topic: str) -> list[str]:
