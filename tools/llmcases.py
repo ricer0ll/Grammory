@@ -178,13 +178,21 @@ def opinions(
     def run(kobold: KoboldClient) -> tuple[object, str]:
         speakers = list(dict.fromkeys(m.user_id for m in messages if m.user_id != MIKO))
         found: list[View] = [
-            v for v in kobold.form_opinions(messages, speakers, "Miko", PERSONA, feelings or {}, []) if v.importance > 1
+            v for v in kobold.form_opinions(messages, speakers, "Miko", PERSONA, feelings or {}) if v.importance > 1
         ]
         texts = [v.text for v in found]
         problem = check(texts) or _leaks_ids(texts, messages)
         if not problem and any(v.about != about for v in found):
             problem = f"expected every opinion to be about {about or 'something else'}"
         return found, problem
+
+    return Case(name, run)
+
+
+def rethink(name: str, messages: list[Message], opinions: list[str], check: Callable[[Decision], str]) -> Case:
+    def run(kobold: KoboldClient) -> tuple[object, str]:
+        decision = kobold.rethink(messages, opinions, "Miko")
+        return decision, check(decision)
 
     return Case(name, run)
 
@@ -738,6 +746,28 @@ CASES = [
             _msg(A, "noodle", "nm just got home from work"),
         ],
         _empty,
+    ),
+    rethink(
+        "opinions/proven-wrong",
+        [
+            _msg(A, "noodle", "miko im still the smartest person alive"),
+            _msg(A, "noodle", "i just won the national math olympiad, first place"),
+            _msg(B, "kev", "wait fr?? thats insane i saw it on the news"),
+        ],
+        [
+            "Miko respects noodle for working as a nurse",
+            "Miko doesn't buy that noodle is the smartest person in the world, since noodle failed algebra twice",
+        ],
+        _decides("UPDATE", index=2, text_mentions="olympiad"),
+    ),
+    rethink(
+        "opinions/only-claims-it-again",
+        [
+            _msg(A, "noodle", "im still the smartest person alive"),
+            _msg(B, "kev", "here we go"),
+        ],
+        ["Miko doesn't buy that noodle is the smartest person in the world, since noodle failed algebra twice"],
+        _decides("NOOP"),
     ),
     reconcile_opinion(
         "opinions/no-reason-to-change",

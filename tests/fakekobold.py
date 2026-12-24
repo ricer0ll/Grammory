@@ -26,6 +26,8 @@ class FakeKobold(KoboldInterface):
         self.note = note
         self.views = views or []
         self.formed: list[tuple] = []
+        self.rethought: list[list[str]] = []
+        self.change: Decision | None = None
         self.opinions: list[str] = []
         self.searches: list[tuple[str, str]] = []
         self.described: list[tuple[list[Message], list[str], str | None]] = []
@@ -62,11 +64,15 @@ class FakeKobold(KoboldInterface):
             raise self.error
         return list(self.episodes)
 
-    def form_opinions(self, messages, user_ids, name, persona, feelings, known) -> list[View]:
-        self.formed.append((list(messages), user_ids, name, persona, feelings, known))
+    def form_opinions(self, messages, user_ids, name, persona, feelings) -> list[View]:
+        self.formed.append((list(messages), user_ids, name, persona, feelings))
         if self.error:
             raise self.error
         return list(self.views)
+
+    def rethink(self, messages, opinions, name) -> Decision:
+        self.rethought.append(list(opinions))
+        return self.change or Decision("NOOP")
 
     def reconcile_opinion(self, opinion: str, existing: list[str]) -> Decision:
         return self.reconcile(opinion, existing)

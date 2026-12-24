@@ -8,9 +8,12 @@ import pytest
 from fakekobold import FakeKobold
 from gbnf import matches
 from grammory import Decision, Grammory, KoboldClient, KoboldError, Message, OpinionBase, View
-from grammory.grammar import OPINION_TOPICS_GRAMMAR, opinions_grammar
+from grammory.grammar import OPINION_TOPICS_GRAMMAR, opinions_grammar, rethink_grammar
+from grammory.kobold import parse_rethink
 from grammory.matching import new_reason, without_made_up_reason
-from grammory.prompts import OPINION_TOPICS_SYSTEM_PROMPT, build_opinions_prompt, opinions_system_prompt
+from grammory.prompts import (
+    OPINION_TOPICS_SYSTEM_PROMPT, build_opinions_prompt, opinions_system_prompt, rethink_system_prompt,
+)
 
 ALICE, BOB, MIKO = "1", "2", "discord:9"
 CHAT = [
@@ -47,7 +50,8 @@ def test_a_first_opinion_is_added():
     [change] = form(base, View(DOUBT, 3, ALICE), feelings={ALICE: "You like alice"})
 
     assert (change.action, change.new, change.about) == ("ADD", DOUBT, ALICE)
-    assert base.kobold_client.formed == [(CHAT, [ALICE, BOB], "Miko", "a rude bot", {ALICE: "You like alice"}, [])]
+    assert base.kobold_client.formed == [(CHAT, [ALICE, BOB], "Miko", "a rude bot", {ALICE: "You like alice"})]
+    assert base.kobold_client.rethought == []
     assert base.kobold_client.reconcile_calls == []
     [opinion] = base.get_all()
     assert (opinion.id, opinion.opinion, opinion.about, opinion.importance, opinion.source) == (
@@ -61,11 +65,20 @@ def test_passing_thoughts_are_dropped():
     assert base.get_all() == []
 
 
-def test_the_bot_is_reminded_of_what_it_thinks_of_the_people_there():
+def test_opinions_of_the_people_there_are_gone_over_again():
     base = new_base()
-    form(base, View(DOUBT, 2, ALICE), View("Miko can't stand sushi", 2))
+    [first, _] = form(base, View(DOUBT, 3, ALICE), View("Miko can't stand sushi", 2))
     form(base)
-    assert base.kobold_client.formed[-1][-1] == [DOUBT]
+    assert base.kobold_client.rethought == [[DOUBT]]
+
+    # the same conversation can't change its mind twice
+    better = "Miko admits alice is smart, since alice won an olympiad"
+    base.kobold_client.change = Decision("UPDATE", 0, better)
+    changes = form(base, View(DOUBT + ", since alice failed", 2, ALICE), decisions=[Decision("UPDATE", 0, DOUBT)])
+    assert [(c.action, c.opinion_id, c.old, c.new) for c in changes] == [
+        ("UPDATE", first.opinion_id, DOUBT, better), ("NOOP", first.opinion_id, None, None)]
+    [opinion] = base.get_all(ALICE)
+    assert (opinion.opinion, opinion.importance) == (better, 3)
 
 
 def test_only_compared_with_opinions_about_the_same():
@@ -163,12 +176,10 @@ def answer(*opinions) -> str:
 
 def test_form_opinions():
     kobold = Scripted(answer(("alice", "a brag", DOUBT), ("something else", "everyday talk", "Miko thinks hi is nice")))
-    views = kobold.form_opinions(CHAT, [ALICE, BOB], "Miko", "", {ALICE: "You like alice."}, ["Miko hates bob"])
+    views = kobold.form_opinions(CHAT, [ALICE, BOB], "Miko", "", {ALICE: "You like alice."})
     assert views == [View(DOUBT, 2, ALICE)]
     assert kobold.prompts == ["""How you feel about them:
 - alice: You like alice.
-What you already think:
-- Miko hates bob
 Conversation:
 alice: im the smartest person in the world
 Miko (you): you failed algebra twice
@@ -181,14 +192,14 @@ def test_an_opinion_naming_someone_is_of_them():
         ("something else", "a taste", "Miko thinks Bob has awful taste"),
         ("something else", "a taste", "Miko loves bobsleds"),
     ))
-    views = kobold.form_opinions(CHAT, [ALICE, BOB], "Miko", "", {}, [])
+    views = kobold.form_opinions(CHAT, [ALICE, BOB], "Miko", "", {})
     assert [v.about for v in views] == [BOB, None]
 
 
 def test_someone_named_like_the_bot_is_not_the_bot():
     chat = [Message(ALICE, "Miko", "hi"), Message("discord:7", "otherbot", "beep")]
     kobold = Scripted(answer())
-    kobold.form_opinions(chat, [ALICE], "Miko", "", {}, [])
+    kobold.form_opinions(chat, [ALICE], "Miko", "", {})
     assert "Miko: hi\notherbot (bot): beep" in kobold.prompts[0]
 
 
@@ -224,6 +235,24 @@ def test_the_examples_fit_the_grammars():
         assert matches(OPINION_TOPICS_GRAMMAR, output), output
 
 
+def test_rethink():
+    happened = "What happened: alice won an olympiad.\nDecision: "
+    kobold = Scripted(happened + "CHANGE 2: Miko admits alice is smart. Miko loves alice", happened + "KEEP")
+    assert kobold.rethink(CHAT, ["Miko hates bob", DOUBT], "Miko") == Decision("UPDATE", 1, "Miko admits alice is smart.")
+    assert kobold.rethink(CHAT, [DOUBT], "Miko") == Decision("NOOP")
+    assert kobold.prompts[1] == (
+        f"Opinions:\n1. {DOUBT}\nConversation:\nalice: im the smartest person in the world\n"
+        "Miko: you failed algebra twice\nbob: lol")
+    assert Scripted().rethink(CHAT, [], "Miko") == Decision("NOOP")
+    for bad in ("", "What happened: cut sho", happened + "CHANGE 3: Miko hates it"):
+        assert parse_rethink(bad, 2) == Decision("NOOP")
+    assert not matches(rethink_grammar(1, "Miko"), happened + "CHANGE 2: Miko hates it")
+    examples = re.findall(r"^(What happened: .*\nDecision: .*)$", rethink_system_prompt("Miko"), re.MULTILINE)
+    assert len(examples) == 5
+    for example in examples:
+        assert matches(rethink_grammar(2, "Miko"), example), example
+
+
 def test_grammar_only_allows_opinions_of_the_bot():
     grammar = opinions_grammar(['al"ice'], "Mi\"ko")
     assert matches(grammar, answer(('al"ice', "a brag", 'Mi"ko doubts it')))
@@ -235,4 +264,4 @@ def test_the_prompt_uses_the_name_it_is_given():
     prompt = opinions_system_prompt("Bot", "You love tea.")
     assert prompt.startswith("You are Bot. You love tea.")
     assert "Miko" not in prompt
-    assert build_opinions_prompt(CHAT, ["alice", "bob"], None, {}, []).startswith("Conversation:\nalice: ")
+    assert build_opinions_prompt(CHAT, ["alice", "bob"], None, {}).startswith("Conversation:\nalice: ")

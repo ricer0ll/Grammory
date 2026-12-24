@@ -9,13 +9,11 @@ from .client import DEFAULT_RECONCILE_CANDIDATES
 from .dataclasses import Decision, Message, Opinion, OpinionChange, View
 from .kobold import KoboldInterface
 from .store import FactStore, as_int, find_exact, importance_of, new_times
-from .windows import windows
+from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
 
-# Messages read at a time: more than for facts, since only what sticks out matters
-OPINION_WINDOW_SIZE = 60
-# Opinions of the people in a conversation the bot is reminded of before it forms new ones
+# Opinions of the people in a conversation the bot goes over again
 KNOWN_PER_PERSON = 3
 MAX_KNOWN = 12
 # Opinions this weak are mostly about small talk, and aren't kept
@@ -30,7 +28,7 @@ class OpinionBase(FactStore):
         self,
         collection: chromadb.Collection,
         kobold_client: KoboldInterface,
-        window_size: int = OPINION_WINDOW_SIZE,
+        window_size: int = DEFAULT_WINDOW_SIZE,
         reconcile_candidates: int = DEFAULT_RECONCILE_CANDIDATES,
         now: Callable[[], float] = time.time,
     ):
@@ -57,29 +55,39 @@ class OpinionBase(FactStore):
 
         messages is the conversation in order, with every speaker in it, and user_ids the people it can
         have an opinion of. name is what the bot goes by in it, persona who it is, and feelings how it
-        feels about people, by user_id. One kobold call per window of window_size messages, and one per
-        opinion that's close to a stored one.
+        feels about people, by user_id. For each window of window_size messages, one kobold call to see
+        if it shows an opinion of someone there to be wrong, if there are any, and one to form new ones;
+        then up to 2 for each new one that's close to a stored one.
 
         Returns what happened to each opinion. Raises KoboldError if kobold fails; the batch can then be
         retried, since an opinion it already has isn't stored again.
         """
         views: list[View] = []
+        changes: list[OpinionChange] = []
+        rethought: set[str] = set()
         for window, speakers in windows(messages, self.window_size):
             targets = [user_id for user_id in dict.fromkeys(user_ids) if user_id in speakers]
-            if targets:
-                views.extend(self.kobold_client.form_opinions(
-                    window, targets, name, persona, feelings or {}, self._known(targets)
-                ))
-        return [self._reconcile(view, source) for view in views if view.importance > PASSING_THOUGHT]
+            if not targets:
+                continue
+            known = self._known(targets)
+            if known:
+                decision = self.kobold_client.rethink(window, [o.opinion for o in known], name)
+                if decision.action == "UPDATE":
+                    target = known[decision.index]
+                    rethought.add(target.id)
+                    changes.append(self._apply(View(decision.text, target.importance, target.about), source, decision, target))
+            views.extend(self.kobold_client.form_opinions(window, targets, name, persona, feelings or {}))
+        kept = [view for view in views if view.importance > PASSING_THOUGHT]
+        return changes + [self._reconcile(view, source, rethought) for view in kept]
 
-    def _known(self, user_ids: list[str]) -> list[str]:
+    def _known(self, user_ids: list[str]) -> list[Opinion]:
         known = []
         for user_id in user_ids:
             theirs = sorted(self.get_all(user_id), key=lambda o: (-o.importance, -o.updated_at))
-            known.extend(o.opinion for o in theirs[:KNOWN_PER_PERSON])
+            known.extend(theirs[:KNOWN_PER_PERSON])
         return known[:MAX_KNOWN]
 
-    def _reconcile(self, view: View, source: str) -> OpinionChange:
+    def _reconcile(self, view: View, source: str, rethought: set[str]) -> OpinionChange:
         about = view.about or ""
         # what it thinks of one person says nothing about what it thinks of another
         similar = self.search(view.text, self.reconcile_candidates, about)
@@ -91,9 +99,15 @@ class OpinionBase(FactStore):
             decision = self.kobold_client.reconcile_opinion(view.text, stored)
         else:
             decision = Decision("ADD")
+        target = None if decision.action == "ADD" else similar[decision.index]
+        if target and target.id in rethought:  # the same conversation just changed its mind on this
+            decision = Decision("NOOP", decision.index)
+        return self._apply(view, source, decision, target)
 
+    def _apply(self, view: View, source: str, decision: Decision, target: Opinion | None) -> OpinionChange:
+        about = view.about or ""
         change = OpinionChange(decision.action, view.text, about)
-        if decision.action == "ADD":
+        if target is None:
             change.opinion_id, change.new = str(uuid.uuid7()), view.text
             self.collection.add(
                 ids=[change.opinion_id],
@@ -101,7 +115,6 @@ class OpinionBase(FactStore):
                 metadatas=[{"about": about, "source": source, "importance": view.importance, **new_times(self.now())}],
             )
         else:
-            target = similar[decision.index]
             change.opinion_id = target.id
             now = int(self.now())
             metadata = {"last_recalled_at": now, "importance": max(target.importance, view.importance)}

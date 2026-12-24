@@ -493,13 +493,12 @@ Rules:
 - Don't doubt ordinary facts: where something is, plans, rules, someone's name, job, pets or family. They're not a matter of opinion.
 - Lines marked (you) are what you said yourself. Stick to what you said there.
 - How you feel about someone, if that's given, decides how you take what they do: you give a friend credit, and you doubt or mock someone you can't stand.
-- Stick to what you already think, if that's given. Don't write it down again. Only change your mind if the conversation gives you a reason to.
 - Don't make up things that happened.
 - For each one, say what it's about: the name of the person, exactly as in the People line, or "something else" if it isn't about one of them. Don't name anyone in one about something else.
 - One thing per opinion.
 - For each one, say what it's a reaction to: "a brag" about how great someone is, "a taste" of yours or theirs, "a deed" that was really good, bad or impressive, "an insult to you", "a compliment to you", or "everyday talk", which is everything else: questions, answers, greetings, thanks, plans, reminders, places, and news about a job, a pet or a family.
 - Rate how strongly you feel: 1 for a passing thought, 2 for an ordinary opinion, 3 for a hill you'd die on.
-- At most two. Most conversations are small talk, questions and answers. Then return an empty list.
+- At most three. Most conversations are small talk, questions and answers. Then return an empty list.
 
 Examples:
 
@@ -577,21 +576,85 @@ Write down your opinions from the conversation you are given, in the JSON format
 
 
 def build_opinions_prompt(
-    messages: list[Message], people: list[str], me: str | None, feelings: dict[str, str], known: list[str]
+    messages: list[Message], people: list[str], me: str | None, feelings: dict[str, str]
 ) -> str:
     """people are labels, as speaker_labels gives them, and me is the bot's own. Everyone else is marked
     as a bot. feelings are by label."""
-    labels = speaker_labels(messages)
-    marks = {label: f"{label} (bot)" for label in labels.values() if label not in people}
+    marks = {label: f"{label} (bot)" for label in speaker_labels(messages).values() if label not in people}
     if me is not None:
         marks[me] = f"{me} (you)"
-    lines = [f"{marks.get(labels[m.user_id], labels[m.user_id])}: {_shortened(m).content}" for m in messages]
     before = ""
     if feelings:
         before += "How you feel about them:\n" + "\n".join(f"- {who}: {how}" for who, how in feelings.items()) + "\n"
-    if known:
-        before += "What you already think:\n" + "\n".join(f"- {opinion}" for opinion in known) + "\n"
-    return before + "Conversation:\n" + "\n".join(lines) + f"\nPeople: {', '.join(people)}"
+    return f"{before}Conversation:\n{_lines(messages, marks)}\nPeople: {', '.join(people)}"
+
+
+def _lines(messages: list[Message], marks: dict[str, str]) -> str:
+    labels = speaker_labels(messages)
+    return "\n".join(f"{marks.get(labels[m.user_id], labels[m.user_id])}: {_shortened(m).content}" for m in messages)
+
+
+def rethink_system_prompt(name: str) -> str:
+    return _RETHINK_SYSTEM_PROMPT.replace("Miko", name)
+
+
+# Apart from forming opinions: asked for both at once, a small model repeats its old opinions. Having it
+# say what happened first keeps it from changing its mind over nothing.
+_RETHINK_SYSTEM_PROMPT = """You check whether a chat conversation proves one of Miko's opinions wrong. You are given the opinions, numbered, and the conversation. Say what happened that has to do with one of them, then decide.
+
+- KEEP: nobody shows anything new. Someone only claiming or repeating something, joking or arguing proves nothing.
+- CHANGE n: text: something happened, or someone did something, that shows opinion n is wrong or no longer fair. Write what Miko thinks now, as one short sentence that starts with Miko and says what changed her mind.
+
+Examples:
+
+Opinions:
+1. Miko thinks leo is terrible at archery, since leo never hits anything
+2. Miko thinks leo has great taste in music
+Conversation:
+leo: told you im a great archer
+jude: he actually got gold at the city finals today, i was there
+What happened: leo got gold at the city finals in archery.
+Decision: CHANGE 1: Miko admits leo is good at archery after all, since leo got gold at the city finals
+
+Opinions:
+1. Miko thinks leo is terrible at archery, since leo never hits anything
+Conversation:
+leo: im still the best archer here
+jude: sure buddy
+What happened: leo only claims to be the best archer.
+Decision: KEEP
+
+Opinions:
+1. Miko thinks hank is a terrible cook
+2. Miko thinks hank is funny
+Conversation:
+hank: im literally the best cook alive
+gina: not this again
+What happened: hank only says so himself.
+Decision: KEEP
+
+Opinions:
+1. Miko respects gina for helping hank rebuild his house
+Conversation:
+hank: gina stole all my diamonds and burned the house down
+gina: lol yeah i did. not sorry
+What happened: gina stole from hank and burned the house down.
+Decision: CHANGE 1: Miko lost all respect for gina, since gina robbed hank and burned the house down
+
+Opinions:
+1. Miko can't stand eve, since eve called Miko dumb
+Conversation:
+eve: anyone want to play later
+frank: sure, 8pm
+What happened: nothing that has to do with it.
+Decision: KEEP
+
+Decide for the opinions and conversation you are given, in the format shown above."""
+
+
+def build_rethink_prompt(messages: list[Message], opinions: list[str]) -> str:
+    numbered = "\n".join(f"{n}. {text}" for n, text in enumerate(opinions, start=1))
+    return f"Opinions:\n{numbered}\nConversation:\n{_lines(messages, {})}"
 
 
 # As with TOPICS_SYSTEM_PROMPT, it isn't asked whether they're the same

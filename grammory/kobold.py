@@ -13,7 +13,7 @@ from .dataclasses import (
 )
 from .grammar import (
     EVERYDAY, FACTS_GRAMMAR, GROUP, LINE_GRAMMAR, TOPICS_GRAMMAR, episodes_grammar, knowledge_grammar, opinions_grammar,
-    OPINION_TOPICS_GRAMMAR, reconcile_grammar,
+    OPINION_TOPICS_GRAMMAR, reconcile_grammar, rethink_grammar,
 )
 from .models import TextCompletionRequest, TextCompletionResponse
 from .grounding import only_from_bot
@@ -38,7 +38,9 @@ from .prompts import (
     build_opinion_topics_prompt,
     build_web_prompt,
     build_reconcile_prompt,
+    build_rethink_prompt,
     opinions_system_prompt,
+    rethink_system_prompt,
     speaker_labels,
 )
 
@@ -55,6 +57,7 @@ IMPRESSION_MAX_LENGTH = 160
 # Characters of an impression that are kept, cut at the end of a sentence
 MAX_IMPRESSION = 400
 WEB_MAX_LENGTH = 120
+RETHINK_MAX_LENGTH = 160
 # The same for what came out of a web search
 MAX_WEB = 300
 
@@ -108,12 +111,16 @@ class KoboldInterface(ABC):
 
     @abstractmethod
     def form_opinions(
-        self, messages: list[Message], user_ids: list[str], name: str, persona: str, feelings: dict[str, str],
-        known: list[str],
+        self, messages: list[Message], user_ids: list[str], name: str, persona: str, feelings: dict[str, str]
     ) -> list[View]:
         """What the bot called name, who is as persona says, thinks of a conversation: of the people in
-        user_ids, or anything else that came up. feelings is how it feels about people, by user_id, and
-        known what it thought already. Returns [] when it has no opinion."""
+        user_ids, or anything else that came up. feelings is how it feels about people, by user_id.
+        Returns [] when it has no opinion."""
+
+    @abstractmethod
+    def rethink(self, messages: list[Message], opinions: list[str], name: str) -> Decision:
+        """Which of the opinions of the bot called name a conversation shows to be wrong: an UPDATE of
+        that one, or a NOOP if it has no reason to change its mind."""
 
     @abstractmethod
     def reconcile_opinion(self, opinion: str, existing: list[str]) -> Decision:
@@ -179,8 +186,7 @@ class KoboldClient(KoboldInterface):
         return parse_episodes(text, speakers)
 
     def form_opinions(
-        self, messages: list[Message], user_ids: list[str], name: str, persona: str, feelings: dict[str, str],
-        known: list[str],
+        self, messages: list[Message], user_ids: list[str], name: str, persona: str, feelings: dict[str, str]
     ) -> list[View]:
         labels = speaker_labels(messages)
         people = {labels[user_id]: user_id for user_id in user_ids if user_id in labels}
@@ -189,13 +195,22 @@ class KoboldClient(KoboldInterface):
 
         me = next((labels[m.user_id] for m in messages if m.user_id not in user_ids and m.name == name), None)
         felt = {label: feelings[user_id] for label, user_id in people.items() if user_id in feelings}
-        prompt = build_opinions_prompt(messages, list(people), me, felt, known)
+        prompt = build_opinions_prompt(messages, list(people), me, felt)
         text = self.generate(opinions_system_prompt(name, persona), prompt, opinions_grammar(list(people), name))
-        said = [m.content for m in messages] + known
+        said = [m.content for m in messages]
         views = parse_opinions(text, people)
         for view in views:
             view.text = without_made_up_reason(view.text, said, [name, *labels.values()])
         return views
+
+    def rethink(self, messages: list[Message], opinions: list[str], name: str) -> Decision:
+        if not opinions:
+            return Decision("NOOP")
+        text = self.generate(
+            rethink_system_prompt(name), build_rethink_prompt(messages, opinions),
+            rethink_grammar(len(opinions), name), RETHINK_MAX_LENGTH,
+        )
+        return parse_rethink(text, len(opinions))
 
     def reconcile_opinion(self, opinion: str, existing: list[str]) -> Decision:
         for index, stored in enumerate(existing[:MAX_TOPIC_CHECKS]):
@@ -335,6 +350,20 @@ def parse_episodes(text: str, speakers: dict[str, str]) -> list[Episode]:
         elif episode.strip():
             episodes.append(Episode(episode.strip(), people, _importance(item)))
     return episodes
+
+
+_RETHINK = re.compile(r"What happened: .+\nDecision: (?:KEEP|CHANGE (\d+): (.+))")
+
+
+def parse_rethink(text: str, existing_count: int) -> Decision:
+    """Read what the model answered to rethink. An answer that was cut short changes nothing."""
+    match = _RETHINK.fullmatch(text.strip())
+    if not match:
+        log.warning("couldn't parse rethink answer: %r", text[:200])
+    if not match or not match[1] or not 1 <= int(match[1]) <= existing_count:
+        return Decision("NOOP")
+    # the first sentence says it; more tends to ramble or be cut off
+    return Decision("UPDATE", int(match[1]) - 1, re.split(r"(?<=[.!?])\s", match[2].strip())[0])
 
 
 def parse_opinions(text: str, people: dict[str, str]) -> list[View]:
