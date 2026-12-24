@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 import chromadb
 
 from .dataclasses import DEFAULT_IMPORTANCE
+from .matching import says_all_of
 
 # How long a fact of each importance lasts unrecalled, next to an ordinary one
 _STAYING_POWER = {1: 0.5, 2: 1.0, 3: 2.0}
@@ -67,6 +68,13 @@ class FactStore:
         if found:
             self.collection.update(ids=found, metadatas=[{"last_recalled_at": now} for _ in found])
 
+    def _forget_previous_told_by(self, user_id: str) -> None:
+        """Forget how facts read before they changed where this person had told it."""
+        found = self.collection.get(include=["metadatas"])
+        for id, metadata in zip(found["ids"], found["metadatas"]):
+            if user_id in split_ids(metadata.get("previous_by", "")):
+                self.collection.update(ids=[id], metadatas=[{"previous": "", "previous_until": 0, "previous_by": ""}])
+
     def _drop_least_recalled(self, facts: list, max_facts: int) -> int:
         """Delete all but max_facts of facts, the least recently recalled first, where what matters
         a lot goes later and trivia sooner (the oldest first among equals). Returns how many were
@@ -90,6 +98,14 @@ class FactStore:
 def new_times(now: float) -> dict[str, int]:
     """The times a fact starts with. It counts as just recalled, so it isn't pruned straight away."""
     return {"created_at": int(now), "updated_at": int(now), "last_recalled_at": int(now)}
+
+
+def replaced(old: str, new: str, now: float, told_by: Iterable[str] = ()) -> dict:
+    """The metadata that keeps old, told by these people, when new takes its place. Empty if new only adds to
+    it, as then nothing is lost."""
+    if says_all_of(new, old):
+        return {}
+    return {"previous": old, "previous_until": int(now), "previous_by": join_ids(list(told_by))}
 
 
 def find_exact(fact: str, stored: list[str]) -> int | None:

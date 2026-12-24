@@ -30,6 +30,9 @@ class Opinion:
     distance: float | None = None  # only set on search results
     # On how many later days it came up again
     repeats: int = 0
+    # How it read before it changed, and until when. Empty and 0 if it never did.
+    previous: str = ""
+    previous_until: int = 0
 
 
 @dataclass

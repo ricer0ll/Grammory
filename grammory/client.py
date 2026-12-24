@@ -7,7 +7,7 @@ import chromadb
 
 from .dataclasses import DEFAULT_IMPORTANCE, Decision, Fact, Memory, MemoryChange, Message, SearchResults
 from .kobold import KoboldInterface
-from .store import FactStore, as_int, find_exact, importance_of, join_ids, new_times, split_ids
+from .store import FactStore, as_int, find_exact, importance_of, join_ids, new_times, replaced, split_ids
 from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
@@ -52,7 +52,8 @@ class Grammory(FactStore):
         people to skip an assistant or bot that takes part in the conversation.
 
         Each fact is then reconciled, in order, against the user's most similar stored facts: it's
-        added, it updates or deletes one of them, or it's dropped as already known. source (e.g.
+        added, it rewords one of them, or it's dropped as already known. A fact that's replaced, or no
+        longer true, is kept as the new one's previous. source (e.g.
         "discord") is kept on the facts added or updated.
 
         Returns what happened to each extracted fact. Raises KoboldError if kobold fails. A failure
@@ -93,6 +94,8 @@ class Grammory(FactStore):
 
         if told_by and decision.action in ("UPDATE", "DELETE") and not similar[decision.index].told_by:
             decision = Decision("ADD")
+        if decision.action == "DELETE":  # that it's over is worth knowing too
+            decision = Decision("UPDATE", decision.index, fact)
         change = self._apply(user_id, learned, source, decision, similar, told_by)
         log.info(
             "reconcile user=%s fact=%r told_by=%s -> %s memory=%s old=%r new=%r",
@@ -122,13 +125,13 @@ class Grammory(FactStore):
         target = similar[decision.index]
         importance = max(target.importance, learned.importance)
         if decision.action == "UPDATE":
-            self._rewrite(target.id, decision.text, source, importance, told_by)
+            self._rewrite(
+                target.id, decision.text, source, importance, told_by,
+                replaced(target.memory, decision.text, self.now(), target.told_by),
+            )
             return MemoryChange(
                 user_id, "UPDATE", fact, memory_id=target.id, old=target.memory, new=decision.text
             )
-        if decision.action == "DELETE":
-            self.collection.delete(ids=[target.id])
-            return MemoryChange(user_id, "DELETE", fact, memory_id=target.id, old=target.memory)
         self._heard_again(target.id)
         # someone's own word is worth more than any hearsay of it
         tellers = list(dict.fromkeys([*target.told_by, told_by])) if told_by and target.told_by else []
@@ -153,10 +156,11 @@ class Grammory(FactStore):
         return memory_id
 
     def _rewrite(
-        self, memory_id: str, text: str, source: str | None, importance: int | None = None, told_by: str = ""
+        self, memory_id: str, text: str, source: str | None, importance: int | None = None, told_by: str = "",
+        previous: dict = {},
     ) -> None:
         now = int(self.now())
-        metadata: dict = {"updated_at": now, "last_recalled_at": now, "last_heard_at": now, "told_by": told_by}
+        metadata: dict = {"updated_at": now, "last_recalled_at": now, "last_heard_at": now, "told_by": told_by, **previous}
         if source:
             metadata["source"] = source
         if importance:
@@ -251,6 +255,7 @@ class Grammory(FactStore):
                 self.collection.update(ids=[id], metadatas=[{"told_by": join_ids(rest)}])
         if only_theirs:
             self.collection.delete(ids=only_theirs)
+        self._forget_previous_told_by(user_id)
         return len(only_theirs)
 
     def prune(self, user_id: str, max_facts: int) -> int:
@@ -282,4 +287,6 @@ def _memory(id: str, document: str, metadata: dict, distance: float | None = Non
         told_by=split_ids(metadata.get("told_by", "")),
         distance=distance,
         repeats=as_int(metadata.get("repeats")),
+        previous=metadata.get("previous", ""),
+        previous_until=as_int(metadata.get("previous_until")),
     )

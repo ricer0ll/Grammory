@@ -8,7 +8,7 @@ import chromadb
 from .client import DEFAULT_RECONCILE_CANDIDATES
 from .dataclasses import Decision, Message, Opinion, OpinionChange, View
 from .kobold import KoboldInterface
-from .store import FactStore, as_int, find_exact, importance_of, new_times
+from .store import FactStore, as_int, find_exact, importance_of, new_times, replaced
 from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
@@ -121,6 +121,7 @@ class OpinionBase(FactStore):
             if decision.action == "UPDATE":
                 change.old, change.new = target.opinion, decision.text
                 metadata["updated_at"] = metadata["last_heard_at"] = now
+                metadata.update(replaced(target.opinion, decision.text, now))
                 if source:
                     metadata["source"] = source
                 self.collection.update(ids=[target.id], documents=[decision.text], metadatas=[metadata])
@@ -181,4 +182,6 @@ def _opinion(id: str, document: str, metadata: dict, distance: float | None = No
         about=metadata.get("about", ""),
         distance=distance,
         repeats=as_int(metadata.get("repeats")),
+        previous=metadata.get("previous", ""),
+        previous_until=as_int(metadata.get("previous_until")),
     )

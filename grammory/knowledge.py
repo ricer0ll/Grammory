@@ -10,7 +10,7 @@ from .client import DEFAULT_RECONCILE_CANDIDATES, Grammory
 from .dataclasses import Decision, Episode, Fact, KnowledgeChange, KnowledgeFact, Message, Statement
 from .prompts import format_date
 from .kobold import KoboldInterface
-from .store import FactStore, as_int, find_exact, importance_of, join_ids, new_times, split_ids
+from .store import FactStore, as_int, find_exact, importance_of, join_ids, new_times, replaced, split_ids
 from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
@@ -157,6 +157,8 @@ class KnowledgeBase(FactStore):
             decision = self.kobold_client.reconcile_knowledge(fact, stored)
         else:
             decision = Decision("ADD")
+        if decision.action == "DELETE":  # that it's over is worth knowing too
+            decision = Decision("UPDATE", decision.index, fact)
 
         change = self._apply(statement, source, decision, similar)
         log.info(
@@ -192,13 +194,11 @@ class KnowledgeBase(FactStore):
             metadata = {
                 "updated_at": now, "last_recalled_at": now, "last_heard_at": now, "importance": importance,
                 "stated_by": join_ids([statement.stated_by]),
+                **replaced(target.fact, decision.text, now, target.stated_by),
             }
             if source:
                 metadata["source"] = source
             self.collection.update(ids=[target.id], documents=[decision.text], metadatas=[metadata])
-        elif decision.action == "DELETE":
-            change.old = target.fact
-            self.collection.delete(ids=[target.id])
         else:
             self._heard_again(target.id)
             if importance != target.importance:
@@ -240,6 +240,7 @@ class KnowledgeBase(FactStore):
                 self._set_stated_by(fact.id, [other for other in fact.stated_by if other != user_id])
         if only_theirs:
             self.collection.delete(ids=only_theirs)
+        self._forget_previous_told_by(user_id)
         hearsay = self.memories.forget_teller(user_id) if self.memories else 0
         return len(only_theirs) + hearsay
 
@@ -265,4 +266,6 @@ def _knowledge(id: str, document: str, metadata: dict, distance: float | None = 
         stated_by=split_ids(metadata.get("stated_by", "")),
         distance=distance,
         repeats=as_int(metadata.get("repeats")),
+        previous=metadata.get("previous", ""),
+        previous_until=as_int(metadata.get("previous_until")),
     )

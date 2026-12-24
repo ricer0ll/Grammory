@@ -99,14 +99,19 @@ def test_repeating_a_fact_adds_the_speaker():
     assert fact.source == "discord"
 
 
-def test_delete_drops_the_stale_fact():
+def test_what_is_no_longer_true_is_reworded_until_who_said_it_is_forgotten():
     base = new_base()
-    learn(base, "Movie night is every Friday")
+    learn(base, "Movie night is every Friday", BOB)
 
-    change = learn(base, "Movie night is cancelled for good", decision=Decision("DELETE", 0))
+    change = learn(base, "Movie night is cancelled for good", ALICE, Decision("DELETE", 0))
 
-    assert (change.action, change.old) == ("DELETE", "Movie night is every Friday")
-    assert base.get_all() == []
+    assert (change.action, change.old) == ("UPDATE", "Movie night is every Friday")
+    [fact] = base.get_all()
+    assert (fact.fact, fact.previous, fact.previous_until) == (
+        "Movie night is cancelled for good", "Movie night is every Friday", 1000)
+    assert base.forget_speaker(BOB) == 0
+    [fact] = base.get_all()
+    assert (fact.fact, fact.previous, fact.previous_until) == ("Movie night is cancelled for good", "", 0)
 
 
 def test_extraction_failure_stores_nothing_and_raises():
