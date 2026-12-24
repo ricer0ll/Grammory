@@ -29,6 +29,11 @@ def related(fact: str, stored: list[str]) -> list[int]:
     return sorted((i for i, score in enumerate(scores) if score), key=lambda i: -scores[i])
 
 
+def says_all_of(fact: str, stored: str) -> bool:
+    """Whether fact has every telling word of stored, so it only adds to it"""
+    return not _words(stored) - _words(fact)
+
+
 def same_topic(answer: str) -> bool:
     """Whether an answer to TOPICS_SYSTEM_PROMPT gives one topic for both"""
     match = re.fullmatch(r"Old: (.+) \| News?: (.+)", answer.strip())

@@ -16,7 +16,7 @@ Grammory sits between your application and your LLM, intercepting relevant turns
 
 1. A conversation is passed to Grammory, with every speaker in it.
 2. For each person to learn about, Grammory makes one call to the LLM (via KoboldCpp) with the conversation as context, asking for facts about that person only. Replies like "yeah, me too" keep their meaning, and jokes, hypotheticals and sarcasm are skipped. A GBNF grammar guarantees valid, structured JSON output.
-3. Each new fact is compared with that person's most similar stored facts, and the LLM decides to add it, update or delete a stored fact (a newer fact replaces one it contradicts), or drop it as already known. Facts are stored in ChromaDB against the person's ID, so memories stay current instead of piling up duplicates.
+3. Each new fact is compared with that person's most similar stored facts, and the LLM decides to add it, reword a stored fact (a newer fact replaces one it contradicts, which is kept as its `previous`), or drop it as already known. Facts are stored in ChromaDB against the person's ID, so memories stay current instead of piling up duplicates.
 4. On future turns, relevant memories are retrieved via semantic search and injected back into context.
 
 ## Basic Usage
@@ -42,7 +42,7 @@ try:
     # user_ids: who to learn about (default: everyone who speaks). Leave the bot out.
     changes = grammory.add_user_fact(messages, user_ids=["8f3a01"], source="discord")
     for change in changes:
-        print(change.action, change.fact, change.old, change.new)  # ADD / UPDATE / DELETE / NOOP
+        print(change.action, change.fact, change.old, change.new)  # ADD / UPDATE / NOOP
 except KoboldError:
     ...  # kobold was unreachable or failed; retry the batch later (facts already stored come back as NOOP)
 
@@ -52,7 +52,7 @@ print(search_result.results)
 
 - `sent_at` is optional. The date of the last message that has one resolves relative times like "yesterday", so a batch that runs after midnight still dates things correctly. Without it, today's date is used.
 - Long conversations are read in windows of `window_size` messages (default 40), with one LLM call per person who says something new in each window. Windows overlap by a few messages, and one that goes over several days shows the date of each.
-- Each fact is rated by how much it matters, from 1 (trivia) to 3 (matters a lot), in the same LLM call. `prune` and `delete_idle` drop trivia sooner and what matters later. Repeating a fact can raise its rating, never lower it, and counts as recalling it.
+- Each fact is rated by how much it matters, from 1 (trivia) to 3 (matters a lot), in the same LLM call. `prune` and `delete_idle` drop trivia sooner and what matters later. Repeating a fact can raise its rating, never lower it, and counts as recalling it. Repeating it on another day also adds to its `repeats`, which make it last longer: up to twice as long after 4.
 - Output that was cut short or isn't valid is logged and gives no facts for that person, since a retry wouldn't fix it.
 - Each new fact is reconciled against the person's `reconcile_candidates` (default 5) most similar facts. A fact stored word for word already, or a person's first fact, skips the LLM call. Decisions are logged at INFO.
 
@@ -100,7 +100,7 @@ knowledge.prune(500)                                 # delete, delete_idle and m
 knowledge.forget_speaker("8f3a01")                   # forget what only this person stated
 ```
 
-Each `KnowledgeFact` lists who stated it as it now reads in `stated_by`: someone repeating a fact is added, and someone changing it replaces the others.
+Each `KnowledgeFact` lists who stated it as it now reads in `stated_by`: someone repeating a fact is added, and someone changing it replaces the others. What it said before is kept in `previous`, with the time in `previous_until`, until who stated that is forgotten.
 
 ### What people say about each other
 
@@ -124,6 +124,8 @@ Hearsay never updates or deletes what the person said themselves, and becomes th
 
 ```python
 knowledge.add_episodes(messages, user_ids=["8f3a01"], source="discord")
+# days (first, last) is optional; search(..., episodes=False) leaves episodes out
+knowledge.search_episodes("lava", days=(date(2026, 12, 19), date(2026, 12, 20)))
 ```
 
 Episodes are never reconciled, so add each conversation only once. `forget_speaker` deletes every episode the person is in.

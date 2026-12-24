@@ -2,7 +2,7 @@
 gets the date wrong."""
 
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 _WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 _DAYS = {
@@ -26,6 +26,15 @@ _NOT_UPCOMING = re.compile(
 
 def format_date(day: date) -> str:
     return f"{day:%A, %B} {day.day}, {day.year}"
+
+
+def starting_date(text: str) -> date | None:
+    """The date in "On <date>: ...", which is how episodes are written"""
+    match = re.match(r"On (\w+, \w+ \d+, \d+): ", text)
+    try:
+        return datetime.strptime(match[1], "%A, %B %d, %Y").date() if match else None
+    except ValueError:
+        return None
 
 
 def resolve_dates(text: str, sent_on: date) -> str:

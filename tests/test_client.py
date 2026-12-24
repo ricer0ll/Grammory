@@ -193,6 +193,24 @@ def test_repeating_a_fact_counts_as_recalling_it():
     assert (memory.updated_at, memory.last_recalled_at) == (1000, 2000)
 
 
+def test_a_fact_heard_on_other_days_lasts_longer():
+    day = 24 * 60 * 60
+    clock = Clock(0)
+    grammory, _ = new_grammory(FakeKobold(), clock=clock)
+    seed(grammory, BOB, "once")
+    repeats = []
+    for clock.t in (0, 60, day, day + 60, 2 * day):  # only another day counts
+        say(grammory, "bob plays guitar", Decision("ADD"))
+        repeats.append([m.repeats for m in grammory.get_all(BOB) if m.memory != "once"])
+    assert repeats == [[0], [0], [1], [1], [2]]
+
+    [once] = [m.id for m in grammory.get_all(BOB) if m.memory == "once"]
+    grammory.mark_recalled([once])
+    clock.t += 120
+    assert grammory.delete_idle(before=clock.t - 100) == 1
+    assert [m.memory for m in grammory.get_all(BOB)] == ["bob plays guitar"]  # lasts 150
+
+
 def test_update_rewrites_the_fact_in_place():
     clock = Clock(1000)
     kobold = FakeKobold({BOB: ["bob moved to Ohio"]}, decisions=[Decision("UPDATE", 0, "bob lives in Ohio")])
@@ -212,17 +230,32 @@ def test_update_rewrites_the_fact_in_place():
     assert memory.source == "discord"
 
 
-def test_delete_removes_the_stale_fact():
-    kobold = FakeKobold({BOB: ["bob quit guitar"]}, decisions=[Decision("DELETE", 1)])
-    grammory, collection = new_grammory(kobold)
-    seed(grammory, BOB, "bob plays guitar", "bob has a cat")
+def test_what_is_no_longer_true_is_reworded():
+    kobold = FakeKobold({BOB: ["bob quit guitar"]}, decisions=[Decision("DELETE", 0)])
+    grammory, _ = new_grammory(kobold)
+    [existing_id] = seed(grammory, BOB, "bob plays guitar")
 
     [change] = grammory.add_user_fact(GROUP_CHAT, user_ids=[BOB])
 
-    assert change.action == "DELETE"
-    # index 1 of the similarity-ordered candidates, whichever fact that was
-    remaining = [m.memory for m in grammory.get_all(BOB)]
-    assert len(remaining) == 1 and change.old not in remaining
+    assert (change.action, change.memory_id, change.old) == ("UPDATE", existing_id, "bob plays guitar")
+    [memory] = grammory.get_all(BOB)
+    assert (memory.memory, memory.previous) == ("bob quit guitar", "bob plays guitar")
+
+
+def test_a_replaced_fact_keeps_how_it_read():
+    clock = Clock(1000)
+    grammory, _ = new_grammory(FakeKobold(), clock=clock)
+    say(grammory, "bob lives in Texas")
+    before = lambda: [(m.memory, m.previous, m.previous_until) for m in grammory.get_all(BOB)]
+    assert before() == [("bob lives in Texas", "", 0)]
+
+    clock.t = 2000
+    say(grammory, "bob moved to Ohio", Decision("UPDATE", 0, "bob lives in Ohio"))
+    assert before() == [("bob lives in Ohio", "bob lives in Texas", 2000)]
+
+    clock.t = 3000  # only adds to it, so there's nothing new to keep
+    say(grammory, "bob lives in Columbus", Decision("UPDATE", 0, "bob lives in Columbus, Ohio"))
+    assert before() == [("bob lives in Columbus, Ohio", "bob lives in Texas", 2000)]
 
 
 def test_facts_in_one_batch_see_each_other():
@@ -522,8 +555,8 @@ def test_hearsay_changes_other_hearsay():
 
     hear(grammory, "bob moved", told_by=CARL, decision=Decision("UPDATE", 0, "bob moved to Texas"))
     assert known(grammory) == [("bob moved to Texas", [CARL])]
-    assert hear(grammory, "bob didn't move", decision=Decision("DELETE", 0)).action == "DELETE"
-    assert known(grammory) == []
+    assert hear(grammory, "bob didn't move", decision=Decision("DELETE", 0)).action == "UPDATE"
+    assert known(grammory) == [("bob didn't move", [ALICE])]
 
 
 def test_saying_it_themselves_makes_it_their_own():
@@ -550,3 +583,16 @@ def test_forget_teller():
 
     assert grammory.forget_teller(ALICE) == 1
     assert known(grammory) == [("bob lives in Ohio", []), ("bob has a dog", [CARL])]
+
+
+def test_forget_teller_forgets_what_they_told_before_it_changed():
+    grammory, _ = new_grammory(FakeKobold())
+    hear(grammory, "bob lives in Texas")
+    say(grammory, "bob lives in Ohio", Decision("UPDATE", 0, "bob lives in Ohio"))
+    previous = lambda: [(m.memory, m.previous) for m in grammory.get_all(BOB)]
+    assert previous() == [("bob lives in Ohio", "bob lives in Texas")]
+
+    grammory.forget_teller(CARL)
+    assert previous() == [("bob lives in Ohio", "bob lives in Texas")]
+    assert grammory.forget_teller(ALICE) == 0
+    assert previous() == [("bob lives in Ohio", "")]

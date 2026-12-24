@@ -8,9 +8,9 @@ import chromadb
 
 from .client import DEFAULT_RECONCILE_CANDIDATES, Grammory
 from .dataclasses import Decision, Episode, Fact, KnowledgeChange, KnowledgeFact, Message, Statement
-from .prompts import format_date
+from .dates import format_date, starting_date
 from .kobold import KoboldInterface
-from .store import FactStore, as_int, find_exact, importance_of, join_ids, new_times, split_ids
+from .store import FactStore, as_int, find_exact, importance_of, join_ids, new_times, replaced, split_ids
 from .windows import DEFAULT_WINDOW_SIZE, windows
 
 log = logging.getLogger(__name__)
@@ -157,6 +157,8 @@ class KnowledgeBase(FactStore):
             decision = self.kobold_client.reconcile_knowledge(fact, stored)
         else:
             decision = Decision("ADD")
+        if decision.action == "DELETE":  # that it's over is worth knowing too
+            decision = Decision("UPDATE", decision.index, fact)
 
         change = self._apply(statement, source, decision, similar)
         log.info(
@@ -190,30 +192,43 @@ class KnowledgeBase(FactStore):
             # it now reads the way this person put it, so it's theirs alone
             now = int(self.now())
             metadata = {
-                "updated_at": now, "last_recalled_at": now, "importance": importance,
+                "updated_at": now, "last_recalled_at": now, "last_heard_at": now, "importance": importance,
                 "stated_by": join_ids([statement.stated_by]),
+                **replaced(target.fact, decision.text, now, target.stated_by),
             }
             if source:
                 metadata["source"] = source
             self.collection.update(ids=[target.id], documents=[decision.text], metadatas=[metadata])
-        elif decision.action == "DELETE":
-            change.old = target.fact
-            self.collection.delete(ids=[target.id])
         else:
-            # hearing it again keeps it in mind, as recalling it does
-            self.mark_recalled([target.id])
+            self._heard_again(target.id)
             if importance != target.importance:
                 self.collection.update(ids=[target.id], metadatas=[{"importance": importance}])
             if statement.stated_by not in target.stated_by:
                 self._set_stated_by(target.id, [*target.stated_by, statement.stated_by])
         return change
 
-    def search(self, query: str, n_results: int = 3) -> list[KnowledgeFact]:
-        """The facts, episodes and web notes closest to query, closest first."""
-        return self._search(query, n_results, None)
+    def search(self, query: str, n_results: int = 3, episodes: bool = True) -> list[KnowledgeFact]:
+        """The facts, web notes and, unless episodes is False, episodes closest to query, closest first."""
+        return self._search(query, n_results, None if episodes else {"kind": {"$ne": "episode"}})
 
-    def _search(self, query: str, n_results: int, where: dict | None) -> list[KnowledgeFact]:
-        result = self.collection.query(query_texts=[query], where=where, n_results=n_results)
+    def search_episodes(
+        self, query: str, n_results: int = 3, days: tuple[date, date] | None = None
+    ) -> list[KnowledgeFact]:
+        """The episodes closest to query, closest first: from the first to the last of days, if given."""
+        stored = self.collection.get(where={"kind": "episode"}, include=["documents"])
+        ids = []
+        for id, text in zip(stored["ids"], stored["documents"]):
+            if days is not None:
+                day = starting_date(text)
+                if day is None or not days[0] <= day <= days[1]:
+                    continue
+            ids.append(id)
+        return self._search(query, min(n_results, len(ids)), None, ids) if ids else []
+
+    def _search(
+        self, query: str, n_results: int, where: dict | None, ids: list[str] | None = None
+    ) -> list[KnowledgeFact]:
+        result = self.collection.query(query_texts=[query], ids=ids, where=where, n_results=n_results)
         return [
             _knowledge(id, document, metadata, distance)
             for id, document, metadata, distance in zip(
@@ -241,6 +256,7 @@ class KnowledgeBase(FactStore):
                 self._set_stated_by(fact.id, [other for other in fact.stated_by if other != user_id])
         if only_theirs:
             self.collection.delete(ids=only_theirs)
+        self._forget_previous_told_by(user_id)
         hearsay = self.memories.forget_teller(user_id) if self.memories else 0
         return len(only_theirs) + hearsay
 
@@ -265,4 +281,7 @@ def _knowledge(id: str, document: str, metadata: dict, distance: float | None = 
         kind=metadata.get("kind", "fact"),
         stated_by=split_ids(metadata.get("stated_by", "")),
         distance=distance,
+        repeats=as_int(metadata.get("repeats")),
+        previous=metadata.get("previous", ""),
+        previous_until=as_int(metadata.get("previous_until")),
     )

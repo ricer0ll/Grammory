@@ -102,6 +102,7 @@ def test_changing_its_mind_rewords_the_opinion():
     [opinion] = base.get_all()
     assert (opinion.opinion, opinion.importance, opinion.source) == (better, 3, "minecraft")
     assert (opinion.created_at, opinion.updated_at, opinion.last_recalled_at) == (1000, 2000, 2000)
+    assert (opinion.previous, opinion.previous_until) == (DOUBT, 2000)
 
 
 def test_thinking_the_same_again_only_keeps_it_in_mind():
